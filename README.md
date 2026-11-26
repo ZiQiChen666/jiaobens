@@ -1,4 +1,4 @@
-# CreatureCurios 后台按键器 v3.26.4
+# CreatureCurios 后台按键器 v3.26.5
 
 Windows 桌面小工具：绑定 `CreatureCurios` 窗口后，在后台循环投递 `A`
 （可选空格拾取），可选技能、喝药、疲劳检测、定时提醒，支持**自动打BOSS**、**后台回放（不抢鼠标键盘）**，
@@ -508,8 +508,12 @@ ACCEL 恢复 accel=(6, 10, 1) speed=13
 
 ```bat
 pip install -r requirements.txt pyinstaller
-python -m PyInstaller --noconfirm --clean CreatureCuriosKeyer.spec
+build.bat
 ```
+
+打包固定只用 `build/`（中间产物）和 `dist/`（成品）两个目录，**不再**每个版本
+生成 `build_vXXXX` / `dist_vXXXX` 文件夹；`dist/` 里的历史版本会保留，
+新包额外复制一份 `dist\CreatureCuriosKeyer_<版本号>.exe`。
 
 ## 十、副本流程（挂机 ↔ 打BOSS 联动）
 
@@ -1106,3 +1110,12 @@ python dungeon_flow.py --run --window CreatureCurios --boss-seconds 90
 - 现在统一成**整窗坐标系**：`click_norm` 按 `GetWindowRect` 换算，鼠标宏录制也用整窗归一化，
   和标定截图完全一致。所以**以前的点位不用重新标**（重新标也行）。
 - 识别区域（BOSS 身形/血量、疲劳、弹窗、进度条）本来就用整窗截图，**不受影响**。
+
+### 主程序「录制回放」也会偏？v3.26.5 一并修了
+
+- v3.26.4 把 `MacroRecorder` 的录制坐标改成整窗归一化，但主程序里负责回放的
+  `MacroPlayer` 还在用 `GetClientRect`（客户区）换算 → 新录的宏回放时会**往上偏一个标题栏**。
+- 现在 `MacroPlayer`（前台真实鼠标 / 后台 PostMessage 两条路径）都按录制时的坐标系换算，
+  和副本流程的 `click_norm` 完全一致。
+- 兼容老录制：新录制的宏 `meta` 里带 `coord: "window"`；没有这个字段的旧宏继续按客户区回放，
+  不会因为升级而错位。

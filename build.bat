@@ -22,16 +22,11 @@ if errorlevel 1 (
     if errorlevel 1 goto fail
 )
 
-echo [1/2] 清理旧的 build / dist ...
-if exist build rmdir /s /q build
-if exist dist rmdir /s /q dist
-
-echo [2/2] 开始打包，请稍候（约 1-3 分钟）...
-python -m PyInstaller --noconfirm --clean CreatureCuriosKeyer.spec
+rem 固定只用 build\ 和 dist\；dist 里的历史版本会保留，新包另存为带版本号的文件
+python build_release.py
 if errorlevel 1 goto fail
 
 echo.
-echo 打包完成： %cd%\dist\CreatureCuriosKeyer.exe
 echo 提示：如果游戏以管理员权限运行，请右键 exe 选择“以管理员身份运行”。
 echo.
 pause

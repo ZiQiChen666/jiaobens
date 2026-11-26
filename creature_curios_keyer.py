@@ -1830,6 +1830,9 @@ class MacroRecorder:
 
     def meta(self) -> dict:
         return {
+            # 新录制的 nx/ny 按**整窗**归一化，回放要靠这个标记选坐标系；
+            # 没有该字段的是老录制（客户区归一化），继续按客户区回放。
+            "coord": "window",
             "screen": [int(self._screen_size[0]), int(self._screen_size[1])],
             "client_rect": [int(v) for v in self._client_rect],
             "client_size": [int(v) for v in self._client_size],
@@ -2199,14 +2202,33 @@ class MacroPlayer(QThread):
         except Exception:
             return "?"
 
-    def _make_point_mapper(self):
-        """把录制时的屏幕坐标映射到当前游戏客户区。"""
+    def _coord_space(self) -> str:
+        """录制用的坐标系：新录制存的是整窗归一化（window），
+
+        老录制存的是客户区归一化（client）。回放必须用同一个坐标系，
+        否则会偏一个标题栏（约 31px）——和 v3.26.4 修地图点走偏是同一个坑。
+        """
+        meta = self.meta or {}
+        return ("window" if str(meta.get("coord") or "").lower() == "window"
+                else "client")
+
+    def _target_rect(self):
+        """当前窗口矩形 (left, top, w, h)，坐标系和录制时保持一致。"""
         try:
-            cur_l, cur_t = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
-            _l, _t, cur_w, cur_h = win32gui.GetClientRect(self.game_hwnd)
-            cur_w, cur_h = int(cur_w), int(cur_h)
+            if self._coord_space() == "window":
+                left, top, right, bottom = win32gui.GetWindowRect(
+                    self.game_hwnd)
+                return (int(left), int(top),
+                        int(right - left), int(bottom - top))
+            left, top = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
+            _l, _t, w, h = win32gui.GetClientRect(self.game_hwnd)
+            return int(left), int(top), int(w), int(h)
         except Exception:
-            return lambda x, y: (int(round(x)), int(round(y)))
+            return 0, 0, 0, 0
+
+    def _make_point_mapper(self):
+        """把录制时的屏幕坐标映射到当前游戏窗口（坐标系和录制时一致）。"""
+        cur_l, cur_t, cur_w, cur_h = self._target_rect()
         if cur_w <= 0 or cur_h <= 0:
             return lambda x, y: (int(round(x)), int(round(y)))
 
@@ -2256,14 +2278,7 @@ class MacroPlayer(QThread):
     def _make_event_mapper(self):
         """优先使用归一化坐标；旧录制回退到屏幕坐标换算。"""
         abs_map = self._make_point_mapper()
-        try:
-            cur_l, cur_t = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
-            _l, _t, cur_w, cur_h = win32gui.GetClientRect(self.game_hwnd)
-            cur_l, cur_t = int(cur_l), int(cur_t)
-            cur_w, cur_h = int(cur_w), int(cur_h)
-        except Exception:
-            cur_l = cur_t = 0
-            cur_w = cur_h = 0
+        cur_l, cur_t, cur_w, cur_h = self._target_rect()
         right = cur_l + cur_w - 1
         bottom = cur_t + cur_h - 1
 
@@ -2357,8 +2372,14 @@ class MacroPlayer(QThread):
         nx = event.get("nx")
         ny = event.get("ny")
         if nx is not None and ny is not None:
-            x = int(round(float(nx) * cw))
-            y = int(round(float(ny) * ch))
+            # nx/ny 的坐标系由录制决定（新录制=整窗）：先换成屏幕点再转客户区，
+            # 不能直接乘客户区宽高，否则会偏一个标题栏。
+            tl, tt, tw, th = self._target_rect()
+            if tw <= 0 or th <= 0:
+                raise RuntimeError("窗口尺寸无效")
+            sx = int(round(tl + float(nx) * tw))
+            sy = int(round(tt + float(ny) * th))
+            x, y = win32gui.ScreenToClient(self.game_hwnd, (sx, sy))
         else:
             sx, sy = map_event(event)
             x, y = win32gui.ScreenToClient(
@@ -2618,16 +2639,14 @@ class MacroPlayer(QThread):
                     )
             if relative:
                 try:
-                    _l, _t, cur_w, cur_h = win32gui.GetClientRect(
-                        self.game_hwnd
-                    )
-                    cl, ct = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
+                    tl, tt, tw, th = self._target_rect()
                     meta = self.meta or {}
                     c0 = meta.get("cursor0_norm")
-                    if isinstance(c0, (list, tuple)) and len(c0) == 2:
+                    if (tw > 0 and th > 0
+                            and isinstance(c0, (list, tuple)) and len(c0) == 2):
                         rel_last = (
-                            int(round(float(cl) + float(c0[0]) * int(cur_w))),
-                            int(round(float(ct) + float(c0[1]) * int(cur_h))),
+                            int(round(tl + float(c0[0]) * tw)),
+                            int(round(tt + float(c0[1]) * th)),
                         )
                 except Exception:
                     rel_last = None

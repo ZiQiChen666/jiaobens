@@ -12,6 +12,7 @@ boss_states/
 last_probe_session.txt
 *.log
 *.tmp
+_debug_*.png
 loopback_target_events.jsonl
 raw_only_target.json
 
