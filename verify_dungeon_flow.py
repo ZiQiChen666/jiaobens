@@ -1355,6 +1355,7 @@ df.win32gui.ClientToScreen = lambda hwnd, pt: (108, 231)         # 客户区原�
 df.app.post_click_client = lambda hwnd, x, y: _rec.append((x, y)) or True
 try:
     g_c = df.WinGame(12345, {"allow_grab": False, "input_mode": "background",
+                             "click_mode": "background",
                              "prime_activate": False}, log=lambda _s: None)
     ok_c = g_c.click_norm((0.5, 0.5))
 finally:
@@ -1363,6 +1364,34 @@ finally:
     df.win32gui.ClientToScreen = _orig_c2s
 check("后台点击：0.5/0.5 → 整窗(748,580) → 客户区(640,349)",
       ok_c is True and _rec == [(640, 349)], str(_rec))
+
+# 默认 click_mode=real：即使输入模式选了「纯后台」，标定点也走真实鼠标
+# （后台 PostMessage 在有的游戏里点歪，角色就“跑乱”）
+_rec3 = []
+_orig_gcp = df.win32api.GetCursorPos
+_orig_set3 = df.win32api.SetCursorPos
+_orig_evt3 = df.win32api.mouse_event
+_orig_fg3 = df.win32gui.GetForegroundWindow
+df.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)
+df.win32gui.GetForegroundWindow = lambda: 12345
+df.win32api.GetCursorPos = lambda: (5, 6)
+df.win32api.SetCursorPos = lambda pt: _rec3.append((int(pt[0]), int(pt[1]))) or True
+df.win32api.mouse_event = lambda *a: None
+try:
+    g_c3 = df.WinGame(12345, {"allow_grab": False, "input_mode": "background",
+                              "prime_activate": False, "block_input": False},
+                      log=lambda _s: None)
+    g_c3._activate_foreground = lambda: True
+    ok_c3 = g_c3.click_norm((0.25, 0.25))
+finally:
+    df.win32api.GetCursorPos = _orig_gcp
+    df.win32api.SetCursorPos = _orig_set3
+    df.win32api.mouse_event = _orig_evt3
+    df.win32gui.GetForegroundWindow = _orig_fg3
+    df.win32gui.GetWindowRect = _orig_rect
+check("纯后台输入模式：标定点默认仍用真实鼠标（点完还原光标）",
+      ok_c3 is True and _rec3[:1] == [(424, 390)] and _rec3[-1] == (5, 6),
+      str(_rec3))
 
 # 真实鼠标：直接点「整窗换算出来的屏幕坐标」
 _rec2 = []

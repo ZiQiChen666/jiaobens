@@ -93,15 +93,17 @@ DEFAULT_PROFILE: dict = {
         "open_map": "m",     # 开地图键（地图1/地图2 都用它）
         "pickup": "space",   # 拾取键
     },
-    "allow_grab": False,      # 是否允许抢占鼠标键盘（False=纯后台，不动光标不切前台）
+    "allow_grab": False,      # 是否允许抢占鼠标键盘（引路宏/前台模式等需要）
     "block_input": True,      # 真实点击那一瞬间短暂屏蔽外部鼠标键盘（需管理员）
     "input_mode": "hybrid",   # hybrid=只在点击时借鼠标（键盘走后台）；foreground=全程占用；background=纯后台
+    "click_mode": "real",     # 标定点位的点击方式：real=真实鼠标（借前台/光标，点完还原）；background=只发后台消息
+                               # 后台 PostMessage 在有的游戏里会点歪/角色走乱，所以默认用 real
     "prime_activate": True,   # 后台模式下补发 WM_ACTIVATE/焦点消息
     "action_gap": 1.0,        # 动作之间的缓冲（秒）
     "nav_macro": {
         "enabled": False,     # 用录制的鼠标宏引路（地图点识别不准时用）
         "events": [],         # 录制下来的点击/按键（归一化客户区坐标）
-        "meta": {},           # 录制时的客户区尺寸（换分辨率也能回放）
+        "meta": {},           # 录制时的整窗尺寸（换分辨率也能回放）
         "speed": 1.0,         # 回放速度 0.25~3.0
         "fallback": False,    # 宏跑完没到 BOSS 时，是否回退到地图点位
     },
@@ -787,25 +789,30 @@ class WinGame:
     def hybrid_mode(self) -> bool:
         return self.input_mode() == "hybrid"
 
+    def _restore_saved_focus(self, quiet: bool = False) -> bool:
+        """把本次点击前的前台窗口还回去（借鼠标点击后调用）。"""
+        with _INPUT_LOCK:
+            saved = int(getattr(self, "_focus_saved", 0) or 0)
+            self._focus_saved = 0
+            if not saved:
+                return False
+            try:
+                if saved == self.hwnd or not win32gui.IsWindow(saved):
+                    return False
+                if int(win32gui.GetForegroundWindow() or 0) != self.hwnd:
+                    return False
+                app._force_foreground_window(saved)
+                if not quiet:
+                    self.log("已把前台/光标还给原来的窗口（键盘继续后台发送）")
+                return True
+            except Exception:
+                return False
+
     def release_focus(self, quiet: bool = False) -> None:
         """把前台还给抢占之前那个窗口（混合模式点完立刻调用）。"""
         if not self.hybrid_mode():
             return
-        with _INPUT_LOCK:
-            saved = getattr(self, "_focus_saved", 0)
-            self._focus_saved = 0
-            if not saved:
-                return
-            try:
-                if saved == self.hwnd or not win32gui.IsWindow(saved):
-                    return
-                if int(win32gui.GetForegroundWindow() or 0) != self.hwnd:
-                    return
-                app._force_foreground_window(saved)
-                if not quiet:
-                    self.log("已把前台/光标还给原来的窗口（键盘继续后台发送）")
-            except Exception:
-                pass
+        self._restore_saved_focus(quiet=quiet)
 
     def pin_user_foreground(self) -> None:
         """记下「你正在用的窗口」，挂机时用它把前台还给你。
@@ -849,12 +856,8 @@ class WinGame:
             except Exception:
                 pass
 
-    def activate(self) -> bool:
-        """把游戏窗口切到前台（只有允许抢占时才真的切）。"""
-        if not self.foreground_mode() or self.dry:
-            return True
-        if not self.allow_grab() and not getattr(self, "force_grab", False):
-            return True   # 纯后台模式：不切前台，只发消息
+    def _activate_foreground(self) -> bool:
+        """强制把游戏切到前台（真实点击前用，不看输入模式）。"""
         with _INPUT_LOCK:
             try:
                 if int(win32gui.GetForegroundWindow() or 0) == self.hwnd:
@@ -874,6 +877,19 @@ class WinGame:
             if not ok:
                 self.log("警告：没能把游戏切到前台，本次不点击（避免点到别的窗口）")
             return ok
+
+    def activate(self) -> bool:
+        """把游戏窗口切到前台（只有允许抢占时才真的切）。"""
+        if not self.foreground_mode() or self.dry:
+            return True
+        if not self.allow_grab() and not getattr(self, "force_grab", False):
+            return True   # 纯后台模式：不切前台，只发消息
+        return self._activate_foreground()
+
+    def click_real(self) -> bool:
+        """标定点位是否用真实鼠标点击（默认是；click_mode=background 才走后台）。"""
+        mode = str(self.profile.get("click_mode", "real") or "real").lower()
+        return mode != "background"
 
     def _client_to_screen(self, client_x: int, client_y: int):
         try:
@@ -921,8 +937,11 @@ class WinGame:
         if self.dry:
             self.log(f"[DRY] click window({sx},{sy}) client({cx},{cy})")
             return True
-        if self.force_grab or (self.foreground_mode() and self.allow_grab()):
-            return self._grab_click(sx, sy, keep_cursor=keep_cursor)
+        if self.force_grab or self.click_real():
+            # 标定点位一律用真实鼠标：切前台 → 移光标点一下 → 光标/前台还原。
+            # 后台 PostMessage 在有的游戏里会点歪，角色就“跑乱”。
+            return self._grab_click(sx, sy, keep_cursor=keep_cursor,
+                                    borrow=True)
         if self.profile.get("prime_activate", True):
             app.prime_background_input(self.hwnd, activate=True)
         ok = app.post_click_client(self.hwnd, cx, cy)
@@ -930,11 +949,16 @@ class WinGame:
             self.last_error = "后台点击发送失败"
         return ok
 
-    def _grab_click(self, x: int, y: int, keep_cursor: bool = False) -> bool:
+    def _grab_click(self, x: int, y: int, keep_cursor: bool = False,
+                    borrow: bool = False) -> bool:
         """真实鼠标点击。x/y 是**屏幕坐标**（click_norm 已按整窗换算好）。
 
-        整段拿全局输入锁，点完光标/前台都还原；多开时 4 个窗口共用
-        _INPUT_LOCK，不会出现 A 窗口把光标移到地图上、B 窗口又还回去的情况。
+        borrow=True：临时把游戏切到前台、借光标点一下，点完把光标和前台还回去。
+        这是标定点位的默认方式；后台 PostMessage 在有的游戏里会点歪，
+        角色就“跑乱”。
+
+        整段拿全局输入锁，多开时 4 个窗口共用 _INPUT_LOCK，不会出现
+        A 窗口把光标移到地图上、B 窗口又还回去的情况。
         """
         hybrid = self.hybrid_mode()
         with _INPUT_LOCK:
@@ -950,7 +974,7 @@ class WinGame:
                     else:
                         self.log("点击时屏蔽外部鼠标键盘失败（需要以管理员运行）"
                                  "→ 不屏蔽，继续点击")
-            if hybrid or keep_cursor:
+            if borrow or hybrid or keep_cursor:
                 try:
                     saved_cursor = win32api.GetCursorPos()
                 except Exception:
@@ -959,9 +983,12 @@ class WinGame:
                 fg = int(win32gui.GetForegroundWindow() or 0)
             except Exception:
                 fg = 0
-            self._focus_saved = fg if fg and fg != self.hwnd else 0
+            self._focus_saved = (fg if (borrow or hybrid) and fg
+                                 and fg != self.hwnd else 0)
             try:
-                if not self.activate():
+                ok_fg = (self._activate_foreground() if borrow
+                         else self.activate())
+                if not ok_fg:
                     self.last_error = "游戏窗口不在前台，已跳过这次点击"
                     return False
                 try:
@@ -983,13 +1010,15 @@ class WinGame:
                     return False
             finally:
                 if not keep_cursor:
-                    if hybrid and saved_cursor is not None:
+                    if (borrow or hybrid) and saved_cursor is not None:
                         try:
                             win32api.SetCursorPos(saved_cursor)
                         except Exception:
                             pass
                     # 用户要求：抢完鼠标键盘要回到原来的界面。
-                    if hybrid:
+                    if borrow:
+                        self._restore_saved_focus(quiet=True)
+                    elif hybrid:
                         self.release_focus(quiet=True)
                 if blocked:
                     block_user_input(False)

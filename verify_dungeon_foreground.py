@@ -120,7 +120,9 @@ check("前台模式下按键仍然送达 M(0x4D)", any((g[1] & 0xFF) == 0x4D for
 
 # 4) 后台模式仍然可用（不动鼠标）
 got.clear()
-bg_profile = df._merge(df.DEFAULT_PROFILE, {"input_mode": "background"})
+bg_profile = df._merge(df.DEFAULT_PROFILE,
+                       {"input_mode": "background",
+                        "click_mode": "background"})
 bg = df.WinGame(hwnd, bg_profile, log=print)
 moved = []
 _real_set = win32api.SetCursorPos
@@ -207,7 +209,8 @@ except Exception:
 
 # ---- 6) 不允许抢占：完全不碰鼠标/前台 ------------------------------
 bg_profile = df._merge(df.DEFAULT_PROFILE,
-                       {"input_mode": "hybrid", "allow_grab": False})
+                       {"input_mode": "hybrid", "allow_grab": False,
+                        "click_mode": "background"})
 bgame = df.WinGame(hwnd, bg_profile, log=print)
 called = []
 _real_set2 = win32api.SetCursorPos

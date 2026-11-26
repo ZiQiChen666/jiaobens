@@ -554,10 +554,20 @@ class CrossTab(QWidget):
         row_map.addStretch(1)
         g.addLayout(row_map, 8, 0, 1, 6)
 
+        self.chk_click_real = QCheckBox(
+            "标定点位用真实鼠标点击（推荐）")
+        self.chk_click_real.setChecked(True)
+        self.chk_click_real.setToolTip(
+            "勾选：点地图点 / BOSS 点 / 进本按钮时，临时把游戏切前台、\n"
+            "用真实鼠标点一下，点完立刻把光标和前台还给你。\n"
+            "不勾：只用 PostMessage 后台点击（部分游戏会点歪、角色跑乱）。")
+        self.chk_click_real.toggled.connect(self._save_from_ui)
+        g.addWidget(self.chk_click_real, 9, 0, 1, 6)
+
         g.addWidget(_hint(
             "疲劳图标/区域不标也能跑：会自动沿用主界面「疲劳检测」框过的区域；"
             "但这页标了更准。点「读一次疲劳」可以先确认能不能读到。"
-        ), 9, 0, 1, 6)
+        ), 10, 0, 1, 6)
         return box
 
     def _build_run(self) -> QWidget:
@@ -687,6 +697,9 @@ class CrossTab(QWidget):
             crop = p.get("cross") or {}
             self.chk_auto_enter.setChecked(bool(crop.get("auto_enter", True)))
             self.chk_auto_exit.setChecked(bool(crop.get("auto_exit", True)))
+            self.chk_click_real.setChecked(
+                str(p.get("click_mode", "real") or "real").lower()
+                != "background")
             self.spin_entry_wait.setValue(float(enter.get("travel_wait", 40.0) or 40.0))
             self.spin_dialog_timeout.setValue(
                 float(enter.get("dialog_timeout", 24.0) or 24.0))
@@ -1496,6 +1509,8 @@ class CrossTab(QWidget):
             if str(p.get("input_mode") or "") == "background":
                 p["input_mode"] = "hybrid"
         p.setdefault("mount", {})["enabled"] = bool(self.chk_mount.isChecked())
+        p["click_mode"] = ("real" if self.chk_click_real.isChecked()
+                           else "background")
         cross["close_map_after_click"] = bool(self.chk_close_map.isChecked())
         cross["close_key"] = self.edit_close_key.text().strip() or "esc"
         cross["map_key"] = self.edit_map_key.text().strip() or "m"

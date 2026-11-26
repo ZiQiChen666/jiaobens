@@ -833,22 +833,34 @@ class DungeonTab(QWidget):
         g.addLayout(row_wh, 11, 0, 1, 4)
 
         self.chk_allow_grab = QCheckBox(
-            "允许抢占鼠标键盘（我在电脑前时勾选；不勾=纯后台，绝不动光标/不切前台）"
+            "允许抢占鼠标键盘（引路宏 / 前台模式需要）"
         )
         self.chk_allow_grab.setChecked(False)
         self.chk_allow_grab.setToolTip(
-            "不勾：只用 PostMessage 发消息，鼠标/前台完全不动（人不在时用这个）。\n"
-            "勾选：需要点击时才借鼠标/切前台，点完立刻还原（人在电脑前时用）。"
+            "引路宏、前台模式这类需要真实鼠标键盘的操作要在勾选后才用。\n"
+            "标定点的点击方式由右边「标定点位用真实鼠标点击」控制。"
         )
         self.chk_allow_grab.toggled.connect(self._save_from_ui)
-        g.addWidget(self.chk_allow_grab, 12, 0, 1, 4)
+        g.addWidget(self.chk_allow_grab, 12, 0, 1, 2)
+
+        self.chk_click_real = QCheckBox(
+            "标定点位用真实鼠标点击（推荐）"
+        )
+        self.chk_click_real.setChecked(True)
+        self.chk_click_real.setToolTip(
+            "勾选：点地图点 / BOSS 点 / 进本按钮时，临时把游戏切前台、\n"
+            "用真实鼠标点一下，点完立刻把光标和前台还给你。\n"
+            "不勾：只用 PostMessage 后台点击（部分游戏会点歪、角色跑乱）。"
+        )
+        self.chk_click_real.toggled.connect(self._save_from_ui)
+        g.addWidget(self.chk_click_real, 12, 2, 1, 2)
 
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel("输入模式"))
         self.combo_input_mode = QComboBox()
         self.combo_input_mode.addItem("混合（推荐）：点击时借鼠标，键盘后台", "hybrid")
         self.combo_input_mode.addItem("前台：整个流程占用鼠标键盘", "foreground")
-        self.combo_input_mode.addItem("纯后台：只发消息（部分游戏不认）", "background")
+        self.combo_input_mode.addItem("纯后台：按键只发消息（点位点击看上面复选框）", "background")
         self.combo_input_mode.setMinimumWidth(300)
         self.combo_input_mode.setToolTip(
             "混合模式：需要点击时临时把游戏切前台、借光标点一下，点完立刻还原；"
@@ -1416,6 +1428,9 @@ class DungeonTab(QWidget):
                     label.setText("未设置")
                     label.setStyleSheet("color: #444444;")
             self.chk_allow_grab.setChecked(bool(p.get("allow_grab", False)))
+            self.chk_click_real.setChecked(
+                str(p.get("click_mode", "real") or "real").lower()
+                != "background")
             self.chk_block_input.setChecked(bool(p.get("block_input", True)))
             nav = p.get("nav_macro") or {}
             self.chk_nav_macro.setChecked(bool(nav.get("enabled", False)))
@@ -1577,6 +1592,8 @@ class DungeonTab(QWidget):
         })
         p.setdefault("retry", {})["rounds"] = int(self.spin_rounds.value())
         p["allow_grab"] = bool(self.chk_allow_grab.isChecked())
+        p["click_mode"] = ("real" if self.chk_click_real.isChecked()
+                           else "background")
         p["block_input"] = bool(self.chk_block_input.isChecked())
         p["input_mode"] = self.combo_input_mode.currentData() or "hybrid"
         nav = p.setdefault("nav_macro", {})
@@ -1928,10 +1945,14 @@ class DungeonTab(QWidget):
         }.get(self.combo_input_mode.currentData() or "hybrid", "")
         self._log(f"=== 副本方案「{self.combo_dungeon.currentData() or '未命名'}」"
                   f"要执行的流程（{_mode_text}）===")
+        if self.chk_click_real.isChecked():
+            self._log("标定点位：真实鼠标点击（点前借前台，点完立刻还原光标/前台）")
+        else:
+            self._log("标定点位：只发后台消息（部分游戏会点歪、角色跑乱）")
         if not self.chk_allow_grab.isChecked():
-            self._log("未允许抢占：纯后台（不切前台、不动光标），鼠标键盘完全归你")
+            self._log("引路宏/前台模式未允许抢占（只影响需要真实键盘鼠标的宏）")
         elif (self.combo_input_mode.currentData() or "hybrid") == "hybrid":
-            self._log("已允许抢占：需要点击时才切前台+借鼠标，点完立刻还原")
+            self._log("已允许抢占：引路宏/点击时才切前台+借鼠标，点完立刻还原")
         self._log(f"① 按「{self.edit_map_key.text().strip() or 'm'}」开地图1 → 点副本入口 "
                   f"→ 等 {self.spin_entry_wait.value():.0f}s → 等进本弹窗"
                   f"（识别到才点「进入游戏」）→ 等加载 {self.spin_load_wait.value():.0f}s")
@@ -1966,11 +1987,10 @@ class DungeonTab(QWidget):
         self._log(f"窗口{slot + 1} 开始（按疲劳自动挂机/打BOSS）"
                   + ("（试跑，不发按键）" if dry else ""))
         if (not self._multi_warned and len(self.threads) >= 2
-                and self.chk_allow_grab.isChecked()
-                and (self.combo_input_mode.currentData() or "hybrid") != "background"):
+                and self.chk_click_real.isChecked()):
             self._multi_warned = True
-            self._log("多开提示：现在是「借真实鼠标点击」模式，几个窗口会互相抢前台，"
-                      "打怪节奏容易被打断。多开建议把「输入模式」改成『纯后台』"
+            self._log("多开提示：标定点位用真实鼠标，几个窗口会轮流抢前台，"
+                      "打怪节奏容易被打断。多开建议取消勾选「标定点位用真实鼠标点击」"
                       "（或者至少勾着「点击时短暂屏蔽外部鼠标键盘」）")
         thread.start()
 
