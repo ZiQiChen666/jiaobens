@@ -107,6 +107,9 @@ class CrossThread(QThread):
 class CrossTab(QWidget):
     """跨图打BOSS 分页。"""
 
+    hotkey_start = Signal()
+    hotkey_stop = Signal()
+
     def __init__(self, host, parent=None):
         super().__init__(parent)
         self.host = host
@@ -155,6 +158,42 @@ class CrossTab(QWidget):
         self._loading = False
         self._load_ui()
         self._refresh_multi_windows()
+        self._install_hotkeys()
+
+    # ------------------------------------------------------------------
+    # 热键 / 刷新
+    # ------------------------------------------------------------------
+    def _install_hotkeys(self) -> None:
+        self.hotkey_start.connect(
+            self._on_hotkey_start, Qt.ConnectionType.QueuedConnection)
+        self.hotkey_stop.connect(
+            self._on_hotkey_stop, Qt.ConnectionType.QueuedConnection)
+        register = getattr(self.host, "register_tab_hotkeys", None)
+        if callable(register):
+            if register(self):
+                self._log("F8 全部开始 / F9 全部停止（按当前标签页生效）")
+            else:
+                self._log("没装 keyboard 库，F8/F9 热键不可用")
+        else:
+            self._log("主窗口不支持统一热键，请用按钮开始/停止")
+
+    def _on_hotkey_start(self) -> None:
+        self._log("[F8] 全部开始（只启动已选窗口的行）")
+        for i in range(len(self.multi_buttons)):
+            if (self.multi_buttons[i].text() == "开始"
+                    and self.multi_combos[i].currentData()):
+                self._toggle_slot(i)
+
+    def _on_hotkey_stop(self) -> None:
+        self._log("[F9] 全部停止")
+        self._stop_all_multi()
+
+    def _refresh_all(self) -> None:
+        """绑定窗口变化后主窗口会调这个。"""
+        try:
+            self._refresh_multi_windows()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 界面

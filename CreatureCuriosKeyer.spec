@@ -18,6 +18,8 @@ a = Analysis(
         'dungeon_wizard',
         'dungeon_cross',
         'dungeon_cross_ui',
+        'automation_flow',
+        'automation_ui',
         'keyboard._winkeyboard',
         'keyboard._winmouse',
         'keyboard._generic',

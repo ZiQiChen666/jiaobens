@@ -2101,6 +2101,15 @@ class DungeonTab(QWidget):
                                   Qt.ConnectionType.QueuedConnection)
         self.hotkey_stop.connect(self._on_hotkey_stop,
                                  Qt.ConnectionType.QueuedConnection)
+        # 主窗口能统一注册就交给主窗口（多个标签页共用 F8/F9，
+        # 否则每页各注册一次会一次按键触发两次）
+        register = getattr(self.host, "register_tab_hotkeys", None)
+        if callable(register):
+            if register(self):
+                self._log("全局热键 F8 开始 / F9 停止（按当前标签页生效）")
+            else:
+                self._log("没装 keyboard 库，F8/F9 热键不可用")
+            return
         try:
             import keyboard as _kb
         except Exception:

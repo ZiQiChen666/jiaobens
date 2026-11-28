@@ -126,6 +126,9 @@ from raw_input_recorder import RawMouseRecorder
 # ---------------------------------------------------------------------------
 
 APP_NAME = "CreatureCurios 后台按键器"
+# 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
+APP_VERSION = "3.27.1"
+APP_VERSION_DATE = "2026-11-27"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
 VK_A = 0x41
@@ -4019,6 +4022,9 @@ class MainWindow(QMainWindow):
 
     # keyboard 库的回调在它自己的线程中执行，通过 Qt Signal 安全地切回 UI 线程。
     hotkey_triggered = Signal()
+    # 扩展页（副本流程 / 自动化合 / 跨图）共用的 F8/F9：
+    # 主窗口只注册一次，按键时派给当前显示的页。
+    hotkey_dispatch = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -4119,7 +4125,7 @@ class MainWindow(QMainWindow):
         self._boss_trigger_timer.setSingleShot(True)
         self._boss_trigger_timer.timeout.connect(self._on_boss_timer_fire)
 
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.setWindowIcon(self._make_icon())
         self.setMinimumSize(820, 700)
         self.resize(880, 760)
@@ -4509,6 +4515,7 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("mainTabs")
+        self._log_startup(f"启动 v{APP_VERSION}（{APP_VERSION_DATE}）")
         self.tabs.addTab(scroll, "单开挂机")
         self.tabs.addTab(self._build_multi_tab(), "多开挂机")
         try:
@@ -4546,9 +4553,29 @@ class MainWindow(QMainWindow):
                 + chr(10) + traceback.format_exc()
             )
             print(f"[警告] 副本流程页加载失败：{type(exc).__name__}: {exc}")
+        try:
+            from automation_ui import AutomationTab
+
+            self.automation_tab = AutomationTab(self)
+            self.tabs.addTab(self.automation_tab, "自动化合")
+            self._log_startup(
+                f"自动化合页已加载（tab 序号 "
+                f"{self.tabs.indexOf(self.automation_tab)}）"
+            )
+        except Exception as exc:  # 自动化合页加载失败不影响主流程
+            self.automation_tab = None
+            import traceback
+
+            detail = traceback.format_exc()
+            self._log_startup(
+                f"自动化合页加载失败：{type(exc).__name__}: {exc}"
+                + chr(10) + detail
+            )
+            print(f"[警告] 自动化合页加载失败：{type(exc).__name__}: {exc}")
         root.addWidget(self.tabs, 1)
 
         self.hint_label = QLabel(
+            f"v{APP_VERSION}（{APP_VERSION_DATE}） · "
             f"快捷键: {HOTKEY_TEXT} 开始/停止；最小化后驻留系统托盘。"
         )
         self.hint_label.setObjectName("hint")
@@ -7932,12 +7959,66 @@ class MainWindow(QMainWindow):
         self._refresh_dungeon_tab()
 
     def _refresh_dungeon_tab(self) -> None:
-        tab = getattr(self, "dungeon_tab", None)
-        if tab is not None:
+        """绑定窗口变化后，刷新各扩展页（副本流程 / 自动化合 / 跨图）里的窗口信息。"""
+        for name in ("dungeon_tab", "automation_tab", "cross_tab"):
+            tab = getattr(self, name, None)
+            if tab is None:
+                continue
             try:
                 tab._refresh_all()
             except Exception:
                 pass
+
+    # -- 扩展页共用的 F8/F9 ------------------------------------------------
+    def register_tab_hotkeys(self, tab) -> bool:
+        """各标签页共用一套 F8/F9：主窗口只注册一次，按键时派给当前页。
+
+        每个页自己 add_hotkey 的话，两个页都注册 → 按一次 F8 两页同时动。
+        这里 keyboard 的回调在它自己的线程里，所以只 emit 信号，
+        真正的分派放到 UI 线程（_on_hotkey_dispatch）。
+        """
+        if not hasattr(self, "_hotkey_tabs"):
+            self._hotkey_tabs = []
+        self._hotkey_tabs.append(tab)
+        if getattr(self, "_tab_hotkeys_ready", False):
+            return True
+        try:
+            import keyboard as _kb
+        except Exception:
+            self._tab_hotkeys_ready = False
+            return False
+        try:
+            self.hotkey_dispatch.connect(
+                self._on_hotkey_dispatch,
+                Qt.ConnectionType.QueuedConnection,
+            )
+        except Exception:
+            pass
+        ok = False
+        for key, kind in (("f8", "start"), ("f9", "stop")):
+            try:
+                _kb.add_hotkey(
+                    key,
+                    lambda k=kind: self.hotkey_dispatch.emit(k),
+                    suppress=False,
+                )
+                ok = True
+            except Exception:
+                pass
+        self._tab_hotkeys_ready = ok
+        return ok
+
+    def _on_hotkey_dispatch(self, kind: str) -> None:
+        """F8/F9 派给当前显示的标签页；不在扩展页上时给第一个扩展页。"""
+        tabs = [t for t in getattr(self, "_hotkey_tabs", []) if t is not None]
+        if not tabs:
+            return
+        current = self.tabs.currentWidget()
+        target = current if current in tabs else tabs[0]
+        sig = getattr(target, "hotkey_start" if kind == "start"
+                      else "hotkey_stop", None)
+        if sig is not None:
+            sig.emit()
 
     @staticmethod
     def _log_startup(text: str) -> None:
@@ -9063,12 +9144,13 @@ class MainWindow(QMainWindow):
                 f"全局热键注册失败{reason}。窗口内热键仍可用。", "warn"
             )
             self.hint_label.setText(
-                f"快捷键: {HOTKEY_TEXT} 开始/停止（全局注册失败，目前仅在窗口内有效）；"
-                "最小化后驻留系统托盘。"
+                f"v{APP_VERSION} · 快捷键: {HOTKEY_TEXT} 开始/停止"
+                "（全局注册失败，目前仅在窗口内有效）；最小化后驻留系统托盘。"
             )
         else:
             self.hint_label.setText(
-                f"快捷键: {HOTKEY_TEXT} 开始/停止；最小化后驻留系统托盘。"
+                f"v{APP_VERSION} · 快捷键: {HOTKEY_TEXT} 开始/停止；"
+                "最小化后驻留系统托盘。"
             )
 
     # -- 退出与窗口事件 ---------------------------------------------------
