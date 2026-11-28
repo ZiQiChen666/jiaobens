@@ -395,6 +395,12 @@ class CrossRunner(df.DungeonRunner):
         key = self.map_key()
         before = self.grab()
         self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
+        # 多开时后台窗口对 M 处理很慢/画面不更新：先切前台再按 M
+        try:
+            self.game.ensure_foreground()
+            self.game.sleep(0.15)
+        except Exception:
+            pass
         self.game.tap(key)
         opened = False
         last = before

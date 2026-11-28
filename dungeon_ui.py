@@ -2017,7 +2017,7 @@ class DungeonTab(QWidget):
         profile = json.loads(json.dumps(self.profile))
         thread = DungeonThread(
             hwnd, profile, rounds, dry=dry, mode=mode,
-            prefix=f"[窗口{slot + 1}] ", parent=self,
+            prefix=f"[窗口{slot + 1} 0x{int(hwnd):X}] ", parent=self,
         )
         thread.line.connect(self._log)
         thread.finished_ok.connect(

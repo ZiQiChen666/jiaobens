@@ -1250,7 +1250,8 @@ class AutomationTab(QWidget):
 
     def _launch(self, slot: int, hwnd: int, dry: bool = False) -> None:
         cfg = af.merge_config(self.settings)
-        prefix = "" if slot == SLOT_SINGLE else f"[{self._slot_name(slot)}] "
+        prefix = ("" if slot == SLOT_SINGLE
+                  else f"[窗口{slot + 1} 0x{int(hwnd):X}] ")
         thread = AutomationThread(hwnd, cfg, dry=dry, parent=self,
                                   prefix=prefix)
         if slot != SLOT_SINGLE:

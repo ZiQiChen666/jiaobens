@@ -973,6 +973,14 @@ class WinGame:
         mode = str(self.profile.get("click_mode", "real") or "real").lower()
         return mode != "background"
 
+    def ensure_foreground(self) -> bool:
+        """把游戏窗口切到前台（不看输入模式）。
+
+        多开时后台窗口对 PostMessage 的 M/点击处理可能很慢，甚至画面不更新；
+        开地图前先切前台，游戏才会真的处理 M 并把地图渲染出来。
+        """
+        return self._activate_foreground()
+
     def _client_to_screen(self, client_x: int, client_y: int):
         try:
             sx, sy = win32gui.ClientToScreen(self.hwnd, (int(client_x), int(client_y)))
@@ -1803,6 +1811,12 @@ class DungeonRunner:
         key = self._key("open_map", "m")
         before = self.grab()
         self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
+        # 多开时后台窗口对 M 处理很慢/画面不更新：先切前台再按 M
+        try:
+            self.game.ensure_foreground()
+            self.game.sleep(0.15)
+        except Exception:
+            pass
         self.game.tap(key)
         # 等地图真正打开（最多 2.4s）：画面变化够大才算打开，
         # 避免地图还没开就点，点到世界 → 角色乱走；也便于判断“地图没开”。

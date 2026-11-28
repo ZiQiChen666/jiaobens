@@ -898,7 +898,8 @@ class CrossTab(QWidget):
         thread = CrossThread(int(hwnd), profile, None, dry=False,
                              mode="run", parent=self)
         thread.line.connect(
-            lambda text, i=slot: self._log(f"[窗口{i + 1}] {text}"))
+            lambda text, i=slot, h=int(hwnd):
+                self._log(f"[窗口{i + 1} 0x{h:X}] {text}"))
         thread.finished_ok.connect(
             lambda ok, fail, i=slot: self._log(
                 f"窗口{i + 1} 结束：成功 {ok} / 失败 {fail}"))
