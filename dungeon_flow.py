@@ -1316,6 +1316,45 @@ class DungeonRunner:
                  f"饱和 {m['sat']:.0f} / 亮度波动 {m['std']:.0f} / "
                  f"亮度 {m['val']:.0f}")
 
+    # OCR 里出现这些词就当成“设置/系统菜单”真的开了（正面证据，不是盲猜）
+    SETTINGS_TEXT_KEYS = ("设置", "音效", "画质", "分辨率", "返回游戏",
+                          "退出游戏", "按键设置", "音量", "界面设置")
+
+    def looks_like_settings_text(self, text) -> bool:
+        t = str(text or "")
+        return any(k in t for k in self.SETTINGS_TEXT_KEYS)
+
+    def detect_settings_by_ocr(self, where: str = "") -> bool:
+        """OCR 看一下疲劳区域：读到“设置/音效…”才按 ESC（有证据才按）。"""
+        if not hasattr(self.game, "client_size"):   # 假窗口（自检）不做真 OCR
+            return False
+        roi = self.fatigue_roi()
+        if not roi:
+            return False
+        frame = self.grab()
+        if frame is None:
+            return False
+        w, h, data = frame
+        try:
+            rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
+            if _OCR_LOCK.acquire(timeout=2.0):
+                try:
+                    text = app.ocr_text_from_bgra(data, w, h, rect)
+                finally:
+                    _OCR_LOCK.release()
+            else:
+                return False
+        except Exception:
+            return False
+        if not self.looks_like_settings_text(text):
+            return False
+        self.log(f"OCR 读到设置界面（{text.strip()[:40]}）"
+                 + (f"（{where}）" if where else "")
+                 + " → 按 ESC 退出（有证据才按，不是盲按）")
+        self.game.tap("esc")
+        self.game.sleep(0.45)
+        return True
+
     def settings_overlay_visible(self, frame=None) -> bool:
         """画面是不是“整片变灰”的菜单/设置界面。
 
@@ -3099,6 +3138,9 @@ class DungeonRunner:
 
         self._hp_ocr_logged = False
         self.release_focus()
+        # 开打前先看一眼：如果设置界面已经开着（上次 ESC 按出来的），
+        # OCR 读到“设置”就退出去；没证据不按。
+        self.detect_settings_by_ocr(f"{desc}开始前")
         self.log(f"{desc}：{seconds:.0f}s（喝药 {potion_every:.0f}s / "
                  f"拾取 {pickup_every:.0f}s）")
         if hp_threshold > 0 and farm.get("hp_roi"):
@@ -3309,6 +3351,13 @@ class DungeonRunner:
                 last_msg = msg
                 if cur is not None:
                     got = (cur, mx, msg)
+                    break
+                # OCR 明确读到“设置/系统菜单”字样 → 这不是盲按，是看到了才按
+                if self.looks_like_settings_text(msg):
+                    self.log(f"OCR 读到设置界面（{str(msg)[:40]}）"
+                             " → 按 ESC 退出（有证据才按）")
+                    self.game.tap("esc")
+                    self.game.sleep(0.45)
                     break
             # 松开：光标/前台还给你
             fn = getattr(self.game, "release_hold", None)
