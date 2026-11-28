@@ -388,17 +388,29 @@ class CrossRunner(df.DungeonRunner):
         self.game.tap(key)
         self.game.sleep(0.8)
 
-    def close_map(self, force: bool = False) -> None:
-        """点完点位把地图关掉（不然一直挂着地图，人物不走/点不到东西）。"""
+    def close_map(self, force: bool = False, reference=None) -> None:
+        """点完点位把地图关掉（不然一直挂着地图，人物不走/点不到东西）。
+
+        reference：点击前「地图开着」的截图。如果点完地图已经自己关了，
+        就**不要再按 ESC** —— 多按的那一下 ESC 会把设置菜单打开（整屏变灰），
+        干扰挂机打怪。
+        """
         crop = self.cross()
         if not force and not bool(crop.get("close_map_after_click", True)):
             return
+        if reference is not None:
+            fr = self.grab()
+            if fr is not None and self.frame_diff(reference, fr) >= 0.10:
+                self.log("地图已自动关闭 → 跳过 ESC（避免打开设置界面）")
+                self.clear_settings_overlay("关地图后")
+                return
         key = str(crop.get("close_key") or "esc")
         self.game.tap(key)
         self.game.sleep(0.35)
+        self.clear_settings_overlay("关地图后")
 
-    def after_map_click(self) -> None:
-        self.close_map()
+    def after_map_click(self, reference=None) -> None:
+        self.close_map(reference=reference)
 
     # ---- 路径 ----
     def run_steps(self, steps, desc: str) -> bool:
@@ -423,14 +435,17 @@ class CrossRunner(df.DungeonRunner):
                     continue
                 self.log(f"{desc} 第 {i}/{total} 步：点地图点 "
                          f"({float(pt[0]):.3f}, {float(pt[1]):.3f}) → 等 {wait:.0f}s")
-                if bool(st.get("open_map", True)):
+                open_map = bool(st.get("open_map", True))
+                map_ref = None
+                if open_map:
                     self.open_map()
+                    map_ref = self.grab()
                 if not self.game.click_norm(pt):
                     self.log(f"{desc} 第 {i} 步：点击失败")
                     return False
                 self.release_focus()
-                if bool(st.get("open_map", True)) and bool(st.get("close_map", True)):
-                    self.close_map()
+                if open_map and bool(st.get("close_map", True)):
+                    self.close_map(reference=map_ref)
             elif typ == "key":
                 key = str(st.get("key") or "").strip()
                 if not key:

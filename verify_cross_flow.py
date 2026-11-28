@@ -327,6 +327,30 @@ r8._goto([0.3, 0.4], 0.2, "测试点")
 _taps8 = [a[1] for a in g8.actions if a[0] == "tap"]
 check("走地图点位（_goto）后也会关地图", _taps8 == ["m", "esc"], str(_taps8))
 
+# 如果点完地图已经被游戏自动关了，就不要再按 ESC（否则会弹出设置菜单）
+class _FrameGame(FakeGame):
+    def __init__(self, frame):
+        super().__init__()
+        self._frame = frame
+
+    def grab(self):
+        return self._frame
+
+
+def _different_frame(w=W, h=H):
+    arr = np.zeros((h, w, 4), np.uint8)
+    arr[..., 3] = 255
+    arr[::2, :] = [40, 40, 220, 255]
+    arr[1::2, :] = [220, 40, 40, 255]
+    return (w, h, arr.tobytes())
+
+_g_auto = _FrameGame(_different_frame())
+_r_auto = dc.CrossRunner(_g_auto, build_profile(), log=lambda _s: None)
+_r_auto.close_map(reference=make_frame())   # 参考=地图开着；当前=已回游戏画面
+_taps_auto = [a[1] for a in _g_auto.actions if a[0] == "tap"]
+check("地图已自动关 → 不再按 ESC（避免打开设置）",
+      "esc" not in _taps_auto, str(_taps_auto))
+
 # ---- 2d) 去程 / 回程 试运行 ----------------------------------------
 p_tg = _profile_with_dungeon()
 g_tg = FakeGame()

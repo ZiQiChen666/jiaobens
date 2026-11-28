@@ -213,6 +213,8 @@ DEFAULT_PROFILE: dict = {
         "sim": 0.80,        # 主相似度阈值
         "sim_loose": 0.60,  # 宽松阈值（配合 ink 占比一起判断）
         "ink_min": 0.05,    # 宽松判定时要求的“区域有东西”比例
+        # 画面突然变灰（设置/菜单界面）时自动按 ESC 退出，避免卡住挂机
+        "settings_esc": True,
     },
     "retry": {"rounds": 0, "gap": 8.0, "max_fail": 3},
 }
@@ -1239,6 +1241,66 @@ class DungeonRunner:
         except Exception:
             return 1.0
 
+    def settings_overlay_visible(self, frame=None) -> bool:
+        """画面是不是“整片变灰”的菜单/设置界面。
+
+        游戏里按 ESC 多按一下会弹出设置菜单，整屏会被灰化、饱和度明显下降；
+        这里用「近灰像素占比 + 平均饱和度 + 亮度波动」一起判断，避免把灰色地形误判。
+        阈值故意取得很严（宁可漏判，不要挂机时乱按 ESC）。
+        """
+        cfg = self.p.get("detect") or {}
+        if not bool(cfg.get("settings_esc", True)):
+            return False
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return False
+        try:
+            arr = frame_array(fr)[:, :, :3].astype(np.int16)
+            h, w = arr.shape[:2]
+            if h <= 0 or w <= 0:
+                return False
+            step = max(1, min(h, w) // 48)
+            small = arr[::step, ::step]
+            r, g, b = small[..., 0], small[..., 1], small[..., 2]
+            mx = np.maximum(np.maximum(r, g), b)
+            mn = np.minimum(np.minimum(r, g), b)
+            sat = mx - mn
+            val = (r + g + b) // 3
+            frac = float((sat <= 16).mean())
+            mean_sat = float(sat.mean())
+            val_std = float(val.std())
+            val_mean = float(val.mean())
+            self._gray_metrics = (frac, mean_sat, val_std, val_mean)
+            # 设置菜单的灰：整屏几乎没有颜色、亮度中等且很均匀。
+            # 要求 val_mean>=55 是为了避开很暗的场景（暗场景不是菜单）。
+            gray = (frac >= 0.86 and mean_sat <= 12.0
+                    and val_std <= 45.0 and 55.0 <= val_mean <= 205.0)
+            if gray:
+                self.log(f"画面变灰：近灰 {frac * 100:.0f}% / "
+                         f"饱和度 {mean_sat:.0f} / 亮度波动 {val_std:.0f} / "
+                         f"亮度 {val_mean:.0f}")
+            return gray
+        except Exception:
+            return False
+
+    def clear_settings_overlay(self, where: str = "") -> bool:
+        """如果画面变灰（设置/菜单界面），按 ESC 退出去。返回是否处理过。"""
+        if not self.settings_overlay_visible():
+            return False
+        for i in range(3):
+            if self._stopping():
+                return True
+            self.log("检测到设置/菜单界面"
+                     + (f"（{where}）" if where else "")
+                     + f" → 按 ESC 退出（{i + 1}/3）")
+            self.game.tap("esc")
+            self.game.sleep(0.45)
+            if not self.settings_overlay_visible():
+                self.log("设置界面已退出，继续")
+                return True
+        self.log("连按 ESC 后画面还是灰的，先继续（可能不是设置界面）")
+        return True
+
     def wait_scene_still(self, seconds: float = 0.8, timeout: float = 12.0,
                          diff_thresh: float = 0.015) -> bool:
         """等人停下来：连续 seconds 秒画面几乎不变就算静止。"""
@@ -1658,6 +1720,8 @@ class DungeonRunner:
                 return
             self.game.tap(self._key("close_ui", "esc"))
             self.game.sleep(0.35)
+        # 回收时多按一下 ESC 可能打开设置菜单 → 变灰就再退出去
+        self.clear_settings_overlay("回收界面后")
         self.gap("回收界面后缓冲")
 
     def wait_anchor_still(self, spec, timeout: float, desc: str,
@@ -1808,11 +1872,14 @@ class DungeonRunner:
         self.log(f"点「{desc}」({float(point[0]):.3f}, {float(point[1]):.3f})"
                  f" → 边走边看（最多 {wait:.0f}s）")
         self.open_map()
+        # 记一张「地图开着」的截图：点完点位后如果地图已经自动关了，
+        # 就不需要再按 ESC（否则 ESC 会打开设置菜单）。
+        map_ref = self.grab()
         if not self.game.click_norm(point):
             self.log(f"点击「{desc}」失败")
             return False
         self.release_focus()
-        self.after_map_click()
+        self.after_map_click(reference=map_ref)
 
         watch = watch_spec if (watch_spec or {}).get("roi") else arrived_spec
         name = watch_desc or (f"{desc}到达标记" if watch is arrived_spec else f"{desc}目标")
@@ -1826,8 +1893,11 @@ class DungeonRunner:
                 self.game.sleep(left)
         return True
 
-    def after_map_click(self) -> None:
-        """点完地图点位之后的钩子（副本流程不用，跨图流程会拿它关地图）。"""
+    def after_map_click(self, reference=None) -> None:
+        """点完地图点位之后的钩子（副本流程不用，跨图流程会拿它关地图）。
+
+        reference：点击前「地图开着」的截图，用来判断点完地图是否已自动关闭。
+        """
         return None
 
     def _arrived_spec(self) -> dict:
@@ -2932,6 +3002,7 @@ class DungeonRunner:
         next_potion = 0.0
         next_pickup = pickup_every
         next_hp_check = 0.0
+        next_ui_check = 0.0
         next_timer_potion = 0.0
         hp_low = False
         hp_low_logged = False
@@ -2942,10 +3013,15 @@ class DungeonRunner:
         bg_warned = False
         while not self._stopping():
             elapsed = self.game.now() - start
+            # 兜底：挂机时每 6 秒看一眼是不是被 ESC 打开了设置/菜单界面（整屏变灰）。
+            if elapsed >= next_ui_check:
+                next_ui_check = elapsed + 6.0
+                self.clear_settings_overlay(f"{desc}中")
             # 先查疲劳：farm_round 里 seconds 可能正好等于 fatigue_every，
             # 如果先判断「到点结束」就永远查不到疲劳，会死在挂机循环里。
             if watch and elapsed >= next_fatigue:
                 next_fatigue = elapsed + fatigue_every
+                self.clear_settings_overlay(f"{desc}·查疲劳前")
                 current, maximum, msg = self.fatigue_check(keep_attacking=True)
                 if current is None:
                     self.log(f"疲劳读不到（{msg}），继续{desc}")
@@ -3047,6 +3123,8 @@ class DungeonRunner:
         roi = self.fatigue_roi()
         if not roi:
             return None, None, "没有疲劳区域（主界面也没框过）"
+        # 读疲劳前先确认没被 ESC 打开设置界面，否则点图标也读不到
+        self.clear_settings_overlay("读疲劳前")
         cfg = self.p.get("fatigue") or {}
         pt = cfg.get("pt")
         if not pt:
@@ -3161,6 +3239,9 @@ class DungeonRunner:
             self.log(f"按 ESC 回主界面（{i + 1}/{esc_times}）")
             self.game.tap("esc")
             self.game.sleep(gap)
+        # 有的游戏放完一键放入会自己关仓库，第二下 ESC 就成了“打开设置”：
+        # 这里直接识别变灰并退出去。
+        self.clear_settings_overlay("放仓库后")
         self.release_focus()
         return True
 

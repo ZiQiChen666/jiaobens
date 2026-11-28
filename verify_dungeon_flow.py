@@ -1471,6 +1471,57 @@ check("试运行标定点：没有点时不崩、返回 False",
       df.DungeonRunner(FakeGame(), _p_prof,
                        log=lambda _s: None).test_points([], "空") is False)
 
+# ---- 设置/菜单界面（整屏变灰）识别 + ESC 退出 -------------------
+def _solid_frame(bgr, w=W, h=H):
+    arr = np.zeros((h, w, 4), np.uint8)
+    arr[..., 0] = bgr[0]
+    arr[..., 1] = bgr[1]
+    arr[..., 2] = bgr[2]
+    arr[..., 3] = 255
+    return (w, h, arr.tobytes())
+
+def _colorful_frame(w=W, h=H):
+    arr = np.zeros((h, w, 4), np.uint8)
+    arr[..., 3] = 255
+    for y in range(0, h, 8):
+        for x in range(0, w, 8):
+            if ((x // 8) + (y // 8)) % 2:
+                arr[y:y + 8, x:x + 8] = [40, 40, 220, 255]   # 红
+            else:
+                arr[y:y + 8, x:x + 8] = [220, 40, 40, 255]   # 蓝
+    return (w, h, arr.tobytes())
+
+_r_gray = df.DungeonRunner(FakeGame(), build_profile(), log=lambda _s: None)
+check("整屏变灰 → 识别成设置/菜单界面",
+      _r_gray.settings_overlay_visible(_solid_frame((128, 128, 128))) is True)
+check("彩色画面 → 不误判成设置界面",
+      _r_gray.settings_overlay_visible(_colorful_frame()) is False)
+check("很暗的画面 → 不误判（暗不是菜单）",
+      _r_gray.settings_overlay_visible(_solid_frame((40, 40, 40))) is False)
+
+class _GrayGame(FakeGame):
+    def __init__(self, frame):
+        super().__init__()
+        self._frame = frame
+
+    def grab(self):
+        return self._frame
+
+_g_gray = _GrayGame(_solid_frame((128, 128, 128)))
+_r_gray2 = df.DungeonRunner(_g_gray, build_profile(), log=lambda _s: None)
+_did = _r_gray2.clear_settings_overlay("自检")
+check("变灰时会按 ESC 退出（最多 3 下）",
+      _did is True and sum(1 for a in _g_gray.actions
+                           if a == ("tap", "esc")) >= 1,
+      str(_g_gray.actions))
+_g_col = _GrayGame(_colorful_frame())
+_r_col = df.DungeonRunner(_g_col, build_profile(), log=lambda _s: None)
+_did2 = _r_col.clear_settings_overlay("自检")
+check("正常彩色画面不会乱按 ESC",
+      _did2 is False
+      and not any(a == ("tap", "esc") for a in _g_col.actions),
+      str(_g_col.actions))
+
 # ---- 多开不互相卡节奏：OCR 抢不到锁就跳过，不挡攻击 ----
 check("能识别「多开的兄弟窗口」标题",
       df.is_game_title("CreatureCurios - 冰牙鲨鱼") is True
