@@ -217,6 +217,8 @@ DEFAULT_PROFILE: dict = {
         "settings_esc": True,
         "settings_check_every": 12.0,   # 挂机时多久看一眼（秒）
         "settings_cooldown": 30.0,      # 退出设置后多久内不再重复查
+        # 地图点下去后如果画面几乎没变（第一下被前台切换/卡顿吃掉）就再点一次
+        "click_retry": True,
     },
     "retry": {"rounds": 0, "gap": 8.0, "max_fail": 3},
 }
@@ -699,6 +701,23 @@ class WinGame:
         self._grab_lock = threading.RLock()
         self.force_grab = False        # 跨图宏回放时强制真实鼠标
         self._snapshot_count = 0
+        # 窗口客户区尺寸：和标定时的尺寸不一致时，点位/按钮容易点偏
+        try:
+            _l, _t, _cw, _ch = win32gui.GetClientRect(self.hwnd)
+            self.client_size = (int(_cw), int(_ch))
+        except Exception:
+            self.client_size = (0, 0)
+        _cal = (profile or {}).get("calib_client_size")
+        if _cal and self.client_size[0] > 0:
+            try:
+                if (abs(int(_cal[0]) - self.client_size[0]) > 4
+                        or abs(int(_cal[1]) - self.client_size[1]) > 4):
+                    self.log(f"⚠ 当前窗口客户区 {self.client_size[0]}x"
+                             f"{self.client_size[1]}，标定时是 "
+                             f"{int(_cal[0])}x{int(_cal[1])} → 点位/按钮可能点偏，"
+                             "建议把这个窗口调成和标定时一样大")
+            except (TypeError, ValueError, IndexError):
+                pass
 
     # -- 基础 --
     def now(self) -> float:
@@ -1858,6 +1877,23 @@ class DungeonRunner:
         except (TypeError, ValueError):
             return point
 
+    def _click_map_point(self, point, reference=None) -> bool:
+        """点地图点位；如果点完画面几乎没变化，重试一次（第一下可能被吃）。"""
+        ok = self.game.click_norm(point)
+        if not ok or reference is None:
+            return ok
+        cfg = self.p.get("detect") or {}
+        if not bool(cfg.get("click_retry", True)):
+            return True
+        self.game.sleep(0.35)
+        fr = self.grab()
+        if fr is not None and self.frame_diff(reference, fr) < 0.03:
+            self.log("点击后画面几乎没变化（第一下可能被吃）→ 再点一次")
+            self.game.sleep(0.25)
+            ok = self.game.click_norm(point)
+            self.log("重试点击：" + ("成功" if ok else "失败"))
+        return ok
+
     def _goto(self, point, wait: float, desc: str,
               arrived_spec: Optional[dict] = None,
               watch_spec: Optional[dict] = None,
@@ -1879,7 +1915,7 @@ class DungeonRunner:
         # 记一张「地图开着」的截图：点完点位后如果地图已经自动关了，
         # 就不需要再按 ESC（否则 ESC 会打开设置菜单）。
         map_ref = self.grab()
-        if not self.game.click_norm(point):
+        if not self._click_map_point(point, map_ref):
             self.log(f"点击「{desc}」失败")
             return False
         self.release_focus()
@@ -3524,6 +3560,15 @@ class DungeonRunner:
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def window_client_size(hwnd: int) -> tuple[int, int]:
+    """窗口客户区尺寸 (w, h)；拿不到返回 (0, 0)。"""
+    try:
+        _l, _t, cw, ch = win32gui.GetClientRect(int(hwnd))
+        return int(cw), int(ch)
+    except Exception:
+        return 0, 0
 
 
 def list_windows(keyword: str = "") -> list[tuple[int, str]]:

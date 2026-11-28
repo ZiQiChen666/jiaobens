@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.27.6"
+APP_VERSION = "3.27.7"
 APP_VERSION_DATE = "2026-11-27"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -184,6 +184,8 @@ HEAL_RECORDS_PATH = os.path.join(_data_folder(), "heal_records.json")
 BOSS_LOG_PATH = os.path.join(_data_folder(), "boss_replay.log")
 RECORD_DEBUG_PATH = os.path.join(_data_folder(), "record_debug.log")
 PLAYER_DEBUG_PATH = os.path.join(_data_folder(), "player_debug.log")
+# 副本流程 / 跨图 / 自动化合 的运行日志（界面里看到的那些，落盘方便事后分析）
+FLOW_LOG_PATH = os.path.join(_data_folder(), "flow_debug.log")
 
 
 MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024   # 单个调试日志最多 2MB
@@ -6502,7 +6504,12 @@ class MainWindow(QMainWindow):
                 combo.clear()
                 combo.addItem("（请选择窗口）", None)
                 for title, hwnd in found:
-                    combo.addItem(f"{title} [0x{hwnd:X}]", hwnd)
+                    try:
+                        _l, _t, _cw, _ch = win32gui.GetClientRect(int(hwnd))
+                        _sz = f" {_cw}x{_ch}"
+                    except Exception:
+                        _sz = ""
+                    combo.addItem(f"{title} [0x{hwnd:X}]{_sz}", hwnd)
                 index_to_select = (
                     combo.findData(desired) if desired is not None else 0
                 )

@@ -400,10 +400,14 @@ class CrossRunner(df.DungeonRunner):
             return
         if reference is not None:
             fr = self.grab()
-            if fr is not None and self.frame_diff(reference, fr) >= 0.10:
-                self.log("地图已自动关闭 → 跳过 ESC（避免打开设置界面）")
-                self.clear_settings_overlay("关地图后")
-                return
+            if fr is not None:
+                diff = self.frame_diff(reference, fr)
+                if diff >= 0.10:
+                    self.log(f"地图已自动关闭（画面差异 {diff:.2f}）"
+                             "→ 跳过 ESC（避免打开设置界面）")
+                    self.clear_settings_overlay("关地图后")
+                    return
+                self.log(f"地图还开着（画面差异 {diff:.2f}）→ 按 ESC 关图")
         key = str(crop.get("close_key") or "esc")
         self.game.tap(key)
         self.game.sleep(0.35)
@@ -440,7 +444,7 @@ class CrossRunner(df.DungeonRunner):
                 if open_map:
                     self.open_map()
                     map_ref = self.grab()
-                if not self.game.click_norm(pt):
+                if not self._click_map_point(pt, map_ref):
                     self.log(f"{desc} 第 {i} 步：点击失败")
                     return False
                 self.release_focus()

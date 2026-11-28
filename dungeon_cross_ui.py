@@ -745,7 +745,9 @@ class CrossTab(QWidget):
         row.addWidget(btn_stop)
         row.addWidget(_hint(
             "每行可独立选映射；同一套映射可给多个窗口用。"
-            "先保存好映射，再选窗口 → 开始"), 1)
+            "先保存好映射，再选窗口 → 开始。\n"
+            "⚠ 几个窗口客户区尺寸要一致（如 1280x720），"
+            "否则点位/按钮会点偏"), 1)
         g.addLayout(row, 4, 0, 1, 8)
         return box
 
@@ -819,7 +821,9 @@ class CrossTab(QWidget):
             combo.clear()
             combo.addItem("（请选择窗口）", None)
             for hwnd, title in wins:
-                combo.addItem(f"{title} [0x{int(hwnd):X}]", int(hwnd))
+                cw, ch = df.window_client_size(int(hwnd))
+                sz = f" {cw}x{ch}" if cw > 0 else ""
+                combo.addItem(f"{title} [0x{int(hwnd):X}]{sz}", int(hwnd))
             desired = int(keep) if keep is not None else None
             if desired is not None and desired in found and desired not in used:
                 idx = combo.findData(desired)
@@ -973,6 +977,14 @@ class CrossTab(QWidget):
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {text}")
+        try:
+            app.append_capped_text(
+                app.FLOW_LOG_PATH,
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] [跨图] {text}"
+                + chr(10),
+                app.MAX_DEBUG_LOG_BYTES)
+        except Exception:
+            pass
 
     def _save(self) -> None:
         try:
@@ -2029,6 +2041,14 @@ class CrossTab(QWidget):
             self.chk_settings_esc.isChecked())
         cross["close_key"] = self.edit_close_key.text().strip() or "esc"
         cross["map_key"] = self.edit_map_key.text().strip() or "m"
+        # 记下“标定时的窗口客户区大小”，运行时如果不一样会提醒点位可能点偏
+        _hwnd = self._hwnd()
+        if _hwnd:
+            try:
+                _l, _t, _cw, _ch = win32gui.GetClientRect(_hwnd)
+                p["calib_client_size"] = [int(_cw), int(_ch)]
+            except Exception:
+                pass
         self._save()
 
     def _set_running(self, running: bool, state: str = "") -> None:

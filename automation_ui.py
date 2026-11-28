@@ -880,7 +880,8 @@ class AutomationTab(QWidget):
         row.addWidget(btn_stop_all)
         row.addWidget(_hint(
             "F8 会启动这里所有已选窗口（一个都没选就跑单开的绑定窗口）；F9 全部停。"
-            "多开建议把输入模式改成「纯后台」，否则几个窗口会互相抢前台。"
+            "多开建议把输入模式改成「纯后台」，否则几个窗口会互相抢前台。\n"
+            "⚠ 几个窗口客户区尺寸要一致（如 1280x720），否则点位/按钮会点偏"
         ), 1)
         g.addLayout(row, 4, 0, 1, 6)
         return box
@@ -1353,7 +1354,9 @@ class AutomationTab(QWidget):
             combo.blockSignals(True)
             combo.clear()
             for hwnd, title in wins:
-                combo.addItem(f"{title[:34]} [0x{hwnd:X}]", hwnd)
+                cw, ch = df.window_client_size(int(hwnd))
+                sz = f" {cw}x{ch}" if cw > 0 else ""
+                combo.addItem(f"{title[:30]} [0x{hwnd:X}]{sz}", hwnd)
             combo.blockSignals(False)
             if keep:
                 idx = combo.findData(keep)
@@ -1412,6 +1415,14 @@ class AutomationTab(QWidget):
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {text}")
+        try:
+            app.append_capped_text(
+                app.FLOW_LOG_PATH,
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] [自动化] {text}"
+                + chr(10),
+                app.MAX_DEBUG_LOG_BYTES)
+        except Exception:
+            pass
 
     def _set_value(self, group: str, key: str, value) -> None:
         if self._loading:

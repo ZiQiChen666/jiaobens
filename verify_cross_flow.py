@@ -112,6 +112,7 @@ def build_profile():
     p["cross"]["auto_enter"] = False      # 这一份先只测路径本身
     p["cross"]["auto_exit"] = False
     p["retry"] = {"rounds": 1, "gap": 1.0, "max_fail": 1}
+    p.setdefault("detect", {})["click_retry"] = False
     return dc.normalize(p)
 
 
@@ -239,6 +240,7 @@ def _profile_with_dungeon():
                               "wait": 1.0, "open_map": True}]
     p["cross"]["back_steps"] = [{"type": "click", "pt": list(PT_BACK),
                                 "wait": 1.0, "open_map": True}]
+    p.setdefault("detect", {})["click_retry"] = False
     return dc.normalize(p)
 
 

@@ -1362,6 +1362,14 @@ class DungeonTab(QWidget):
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {text}")
+        try:
+            app.append_capped_text(
+                app.FLOW_LOG_PATH,
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] [副本] {text}"
+                + chr(10),
+                app.MAX_DEBUG_LOG_BYTES)
+        except Exception:
+            pass
 
     def _save(self) -> None:
         """攒 0.5 秒再写盘：界面上拖数值会连发 valueChanged，
@@ -1626,6 +1634,14 @@ class DungeonTab(QWidget):
         nav["fallback"] = bool(self.chk_nav_fallback.isChecked())
         nav["speed"] = float(self.spin_nav_speed.value())
         p.setdefault("retry", {})["gap"] = float(self.spin_gap.value())
+        # 记下“标定时的窗口客户区大小”，运行时如果不一样会提醒点位可能点偏
+        _hwnd = self._hwnd()
+        if _hwnd:
+            try:
+                _l, _t, _cw, _ch = win32gui.GetClientRect(_hwnd)
+                p["calib_client_size"] = [int(_cw), int(_ch)]
+            except Exception:
+                pass
         self._save()
 
     def _refresh_windows(self) -> None:
@@ -1643,7 +1659,9 @@ class DungeonTab(QWidget):
             combo.blockSignals(True)
             combo.clear()
             for hwnd, title in wins:
-                combo.addItem(f"{title[:34]} [0x{hwnd:X}]", hwnd)
+                cw, ch = df.window_client_size(int(hwnd))
+                sz = f" {cw}x{ch}" if cw > 0 else ""
+                combo.addItem(f"{title[:30]} [0x{hwnd:X}]{sz}", hwnd)
             combo.blockSignals(False)
 
         # 自动排队：第 1 行放第 1 个窗口，第 2 行放第 2 个……互不重复

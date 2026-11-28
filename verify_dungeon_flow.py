@@ -192,7 +192,7 @@ def build_profile(**over):
                     "pt": [0.10, 0.90], "roi": [0.4, 0.05, 0.2, 0.05]},
         "loop": {"boss_seconds": 60.0, "fatigue_every": 0,
                  "default_action": "boss"},
-        "detect": {"poll": 0.3},
+        "detect": {"poll": 0.3, "click_retry": False},
         "retry": {"rounds": 1, "gap": 1.0, "max_fail": 2},
     })
     return df._merge(p, over)
@@ -1491,6 +1491,32 @@ check("试运行标定点：每个点都点了 + 开图点都按了 M",
 check("试运行标定点：没有点时不崩、返回 False",
       df.DungeonRunner(FakeGame(), _p_prof,
                        log=lambda _s: None).test_points([], "空") is False)
+
+# ---- 地图点第一下被吃 → 画面没变就重试一次 -------------------
+class _SameFrameGame(FakeGame):
+    def __init__(self):
+        super().__init__()
+        self._f = make_frame()
+
+    def grab(self):
+        return self._f
+
+_p_retry = build_profile()
+_p_retry["detect"]["click_retry"] = True
+g_retry = _SameFrameGame()
+r_retry = df.DungeonRunner(g_retry, _p_retry, log=lambda _s: None)
+r_retry._click_map_point(PT_BOSS, make_frame())
+_clicks_retry = [a for a in g_retry.actions
+                 if a[0] == "click"
+                 and a[1] == tuple(round(float(v), 3) for v in PT_BOSS)]
+check("地图点完画面没变化 → 自动重试一次",
+      len(_clicks_retry) == 2, str(g_retry.actions))
+
+g_noretry = _SameFrameGame()
+r_noretry = df.DungeonRunner(g_noretry, build_profile(), log=lambda _s: None)
+r_noretry._click_map_point(PT_BOSS, make_frame())
+_clicks_nr = [a for a in g_noretry.actions if a[0] == "click"]
+check("关掉 click_retry 后不重试", len(_clicks_nr) == 1, str(g_noretry.actions))
 
 # ---- 设置/菜单界面（整屏变灰）识别 + ESC 退出 -------------------
 def _solid_frame(bgr, w=W, h=H):
