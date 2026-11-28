@@ -1252,13 +1252,31 @@ class DungeonTab(QWidget):
                                         if self.multi_buttons[i].text() == "开始"])
         btn_stop = QPushButton("全部停止")
         btn_stop.clicked.connect(self._stop_all)
+        btn_arrange = QPushButton("自动排列（不重叠）")
+        btn_arrange.setToolTip(
+            "把已选窗口排成 2x2 不重叠网格（自动保持 16:9）。\n"
+            "解决窗口叠在一起、点击落到兄弟窗口导致寻路异常。")
+        btn_arrange.clicked.connect(self._arrange_multi)
         row.addWidget(btn_refresh)
         row.addWidget(btn_names)
+        row.addWidget(btn_arrange)
         row.addWidget(btn_all)
         row.addWidget(btn_stop)
         row.addStretch(1)
         g.addLayout(row, 4, 0, 1, 8)
         return box
+
+    def _arrange_multi(self) -> None:
+        if any(t.isRunning() for t in self.threads.values()):
+            self._log("有窗口在运行，先停止再自动排列")
+            return
+        hwnds = [c.currentData() for c in self.multi_combos if c.currentData()]
+        if not hwnds:
+            QMessageBox.information(self, "没有窗口", "先在多开里选好窗口。")
+            return
+        n = df.arrange_windows(hwnds, cols=2)
+        self._log(f"已把 {n} 个游戏窗口排成不重叠网格（16:9，自动缩放）")
+        self._refresh_windows()
 
     def _refresh_slot_name(self, index: int) -> None:
         """刷新某一行的角色名（用主程序的 NameReader + 角色名区域）。"""

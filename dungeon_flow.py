@@ -726,15 +726,18 @@ class WinGame:
         except Exception:
             self.client_size = (0, 0)
         _cal = (profile or {}).get("calib_client_size")
-        if _cal and self.client_size[0] > 0:
+        if _cal and self.client_size[0] > 0 and self.client_size[1] > 0:
             try:
-                if (abs(int(_cal[0]) - self.client_size[0]) > 4
-                        or abs(int(_cal[1]) - self.client_size[1]) > 4):
+                # 这个游戏整体按比例缩放，只要宽高比一样，缩放窗口不影响点位；
+                # 只有宽高比变了才提醒。
+                a1 = self.client_size[0] / self.client_size[1]
+                a2 = int(_cal[0]) / int(_cal[1])
+                if abs(a1 - a2) > 0.08:
                     self.log(f"⚠ 当前窗口客户区 {self.client_size[0]}x"
                              f"{self.client_size[1]}，标定时是 "
-                             f"{int(_cal[0])}x{int(_cal[1])} → 点位/按钮可能点偏，"
-                             "建议把这个窗口调成和标定时一样大")
-            except (TypeError, ValueError, IndexError):
+                             f"{int(_cal[0])}x{int(_cal[1])}（宽高比不同）"
+                             "→ 点位/按钮可能点偏")
+            except (TypeError, ValueError, IndexError, ZeroDivisionError):
                 pass
 
     # -- 基础 --
@@ -1096,13 +1099,34 @@ class WinGame:
                     return False
                 # 多开窗口经常互相重叠：如果目标点上压着的是别的游戏窗口，
                 # 这一下就不能点（会把别的窗口的角色点走）。
+                topmost_set = False
                 if not self._point_belongs_to_self(x, y):
                     self._activate_foreground()
                     self.sleep(0.12)
                     if not self._point_belongs_to_self(x, y):
+                        # 临时把本窗口置顶再点，点完取消置顶；不依赖前台切换
+                        try:
+                            win32gui.SetWindowPos(
+                                self.hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
+                                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                                | win32con.SWP_NOACTIVATE)
+                            topmost_set = True
+                            self.sleep(0.08)
+                        except Exception:
+                            topmost_set = False
+                    if not self._point_belongs_to_self(x, y):
                         self.last_error = "点击目标被其它窗口挡住"
                         self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
                                  "（多开窗口重叠）→ 跳过这次点击，避免点错窗口")
+                        if topmost_set:
+                            try:
+                                win32gui.SetWindowPos(
+                                    self.hwnd, win32con.HWND_NOTOPMOST,
+                                    0, 0, 0, 0,
+                                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                                    | win32con.SWP_NOACTIVATE)
+                            except Exception:
+                                pass
                         return False
                 try:
                     win32api.SetCursorPos((int(x), int(y)))
@@ -1133,6 +1157,14 @@ class WinGame:
                         self._restore_saved_focus(quiet=True)
                     elif hybrid:
                         self.release_focus(quiet=True)
+                if topmost_set:
+                    try:
+                        win32gui.SetWindowPos(
+                            self.hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0,
+                            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                            | win32con.SWP_NOACTIVATE)
+                    except Exception:
+                        pass
                 if blocked:
                     block_user_input(False)
 
@@ -3728,6 +3760,58 @@ def window_client_size(hwnd: int) -> tuple[int, int]:
         return int(cw), int(ch)
     except Exception:
         return 0, 0
+
+
+def arrange_windows(hwnds, cols: int = 2) -> int:
+    """把几个游戏窗口排成不重叠的网格（保持 16:9 客户区）。
+
+    多开窗口大面积重叠时，真实鼠标点击可能落到兄弟窗口上；
+    自动排列之后目标点就不会被别的游戏窗口盖住。
+    """
+    wins = [int(h) for h in (hwnds or []) if h]
+    if not wins:
+        return 0
+    try:
+        mon = win32api.MonitorFromWindow(wins[0],
+                                         win32con.MONITOR_DEFAULTTONEAREST)
+        info = win32api.GetMonitorInfo(mon)
+        wx, wy, wr, wb = info.get("Work") or info.get("Monitor")
+    except Exception:
+        wx = wy = 0
+        wr = int(win32api.GetSystemMetrics(0))
+        wb = int(win32api.GetSystemMetrics(1))
+    n = len(wins)
+    cols = max(1, min(int(cols or 2), n))
+    rows = (n + cols - 1) // cols
+    tile_w = max(200, (int(wr) - int(wx)) // cols)
+    tile_h = max(150, (int(wb) - int(wy)) // rows)
+    margin = 10
+    cw = min(tile_w - margin * 2, int((tile_h - margin * 2) * 16 / 9))
+    ch = int(cw * 9 / 16)
+    if cw < 320 or ch < 180:
+        cw, ch = 640, 360
+    done = 0
+    for i, hwnd in enumerate(wins):
+        try:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                time.sleep(0.15)
+            wr_ = win32gui.GetWindowRect(hwnd)
+            cr = win32gui.GetClientRect(hwnd)
+            bw = (int(wr_[2]) - int(wr_[0])) - (int(cr[2]) - int(cr[0]))
+            bh = (int(wr_[3]) - int(wr_[1])) - (int(cr[3]) - int(cr[1]))
+            row, col = i // cols, i % cols
+            x = int(wx) + col * tile_w + margin
+            y = int(wy) + row * tile_h + margin
+            win32gui.SetWindowPos(
+                hwnd, 0, x, y, int(cw) + max(0, bw), int(ch) + max(0, bh),
+                win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+            )
+            done += 1
+            time.sleep(0.12)
+        except Exception:
+            continue
+    return done
 
 
 def list_windows(keyword: str = "") -> list[tuple[int, str]]:
