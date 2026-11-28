@@ -58,7 +58,9 @@ def default_profile() -> dict:
         "back_macro": {"events": [], "meta": {}, "speed": 1.0},
         "auto_enter": True,            # 到图1 后自动「进入副本」
         "auto_exit": True,             # 打完 BOSS 自动「退出副本」
-        "close_map_after_click": True, # 点完地图点位顺手把地图关掉
+        # 点完地图点位顺手把地图关掉。默认关：盲按 ESC 会把设置菜单打开；
+        # 游戏会自动关图的就不需要这一下。
+        "close_map_after_click": False,
         "close_key": "esc",            # 关地图用的键
         "map_key": "m",                # 开图键（和副本流程一致）
         # 映射方案：每个 = 一套「图2 小怪 + 图1 BOSS + 去/回程路径」的标定快照
@@ -218,7 +220,13 @@ def normalize(profile: dict) -> dict:
         crop.get("warehouse_each_boss", True))
     crop["auto_enter"] = bool(crop.get("auto_enter", True))
     crop["auto_exit"] = bool(crop.get("auto_exit", True))
-    crop["close_map_after_click"] = bool(crop.get("close_map_after_click", True))
+    # v3.27.10：默认不再“点完地图就按 ESC”（盲按 ESC 会打开设置菜单），
+    # 旧标定强制关一次；界面里重新勾选会保留。
+    det = p.setdefault("detect", {})
+    if isinstance(det, dict) and int(det.get("close_map_safe_ver", 0) or 0) < 1:
+        crop["close_map_after_click"] = False
+        det["close_map_safe_ver"] = 1
+    crop["close_map_after_click"] = bool(crop.get("close_map_after_click", False))
     crop["close_key"] = str(crop.get("close_key") or "esc").strip() or "esc"
     crop["map_key"] = str(crop.get("map_key") or "m").strip() or "m"
     # 映射方案：保留每个映射的快照（名字 + data）
@@ -388,13 +396,24 @@ class CrossRunner(df.DungeonRunner):
         before = self.grab()
         self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
         self.game.tap(key)
-        self.game.sleep(0.8)
-        after = self.grab()
+        opened = False
+        last = before
+        deadline = self.game.now() + 2.4
+        while not self._stopping() and self.game.now() < deadline:
+            self.game.sleep(0.3)
+            cur = self.grab()
+            if cur is None:
+                continue
+            last = cur
+            if before is not None and self.frame_diff(before, cur) >= 0.15:
+                opened = True
+                break
+        after = last
         if after is not None:
             self._last_map_frame = after
         if before is not None and after is not None:
             diff = self.frame_diff(before, after)
-            flag = "（画面几乎没变，地图可能没开）" if diff < 0.02 else ""
+            flag = "" if opened else "（画面变化不大，地图可能没开）"
             self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def close_map(self, force: bool = False, reference=None) -> None:
@@ -405,7 +424,8 @@ class CrossRunner(df.DungeonRunner):
         干扰挂机打怪。
         """
         crop = self.cross()
-        if not force and not bool(crop.get("close_map_after_click", True)):
+        if not force and not bool(crop.get("close_map_after_click", False)):
+            self.log("不关地图（配置关闭：不主动按 ESC，避免打开设置）")
             return
         key = str(crop.get("close_key") or "esc")
         # 只有“画面还像地图”才按 ESC；点完地图如果已经自动关图，

@@ -365,14 +365,20 @@ def load_profile(path: Optional[str] = None) -> dict:
 
 def _normalize_profile(p: dict) -> dict:
     """把旧版标定的“太严”阈值调松，否则弹窗明明在也识别不到。"""
-    # v3.27.8：之前的“变灰自动ESC / 点击重试”默认打开后误判严重，
-    # 对旧标定强制关一次；以后用户在界面上重新勾选会保留。
+    # v3.27.10：盲按 ESC 会打开设置菜单，对旧标定强制关一次：
+    # 变灰自动ESC / 点击重试 / 回收界面ESC 全关；以后在界面/配置里重新打开会保留。
     try:
         det = p.setdefault("detect", {})
-        if isinstance(det, dict) and int(det.get("safe_esc_ver", 0) or 0) < 1:
+        if isinstance(det, dict) and int(det.get("safe_esc_ver", 0) or 0) < 2:
             det["settings_esc"] = False
             det["click_retry"] = False
-            det["safe_esc_ver"] = 1
+            det["safe_esc_ver"] = 2
+        enter_cfg = p.setdefault("enter", {})
+        if (isinstance(enter_cfg, dict)
+                and int(det.get("safe_esc_ver", 0) or 0) == 2
+                and not det.get("recover_esc_migrated")):
+            enter_cfg["recover_esc"] = 0
+            det["recover_esc_migrated"] = True
     except Exception:
         pass
     loose_defaults = {"sim": 0.80, "sim_loose": 0.60, "ink_min": 0.05}
@@ -1753,13 +1759,26 @@ class DungeonRunner:
         before = self.grab()
         self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
         self.game.tap(key)
-        self.game.sleep(0.8)
-        after = self.grab()
+        # 等地图真正打开（最多 2.4s）：画面变化够大才算打开，
+        # 避免地图还没开就点，点到世界 → 角色乱走；也便于判断“地图没开”。
+        opened = False
+        last = before
+        deadline = self.game.now() + 2.4
+        while not self._stopping() and self.game.now() < deadline:
+            self.game.sleep(0.3)
+            cur = self.grab()
+            if cur is None:
+                continue
+            last = cur
+            if before is not None and self.frame_diff(before, cur) >= 0.15:
+                opened = True
+                break
+        after = last
         if after is not None:
             self._last_map_frame = after   # 记住“地图开着”的样子
         if before is not None and after is not None:
             diff = self.frame_diff(before, after)
-            flag = "（画面几乎没变，地图可能没开）" if diff < 0.02 else ""
+            flag = "" if opened else "（画面变化不大，地图可能没开）"
             self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def recover_ui(self, reason: str = "") -> None:
@@ -1769,7 +1788,7 @@ class DungeonRunner:
         接着那一下点击就点到游戏世界里 → 角色乱走（这就是"走偏"）。
         """
         enter = self.p.get("enter") or {}
-        esc_times = max(0, int(enter.get("recover_esc", 1) or 0))
+        esc_times = max(0, int(enter.get("recover_esc", 0) or 0))
         if reason:
             self.log(f"回收界面：{reason}")
         # 只有“画面还像地图”才按 ESC；否则这一下 ESC 会把设置菜单打开。

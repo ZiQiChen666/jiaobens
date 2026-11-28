@@ -1098,7 +1098,8 @@ check("读疲劳期间也在拾取", "space" in _fat_taps, str(_fat_taps))
 # ---- 进本超时 → 关界面 + 回地图重新点（修"走歪"）----
 p_rec = build_profile()
 p_rec["enter"].update({"travel_wait": 1.0, "dialog_timeout": 1.0,
-                       "blind_confirm_after": 10.0, "retry": 2})
+                       "blind_confirm_after": 10.0, "retry": 2,
+                       "recover_esc": 1})
 p_rec["farm"]["travel_wait"] = 1.0
 p_rec["farm"]["boss_retry"] = 2
 g_rec = FakeGame(enter_appears=False)
@@ -1589,7 +1590,9 @@ check("回收界面：地图已关 → 不按 ESC",
       str(_g_closed.actions))
 
 _g_open = _SameFrameGame()
-_r_open = df.DungeonRunner(_g_open, build_profile(), log=lambda _s: None)
+_p_open = build_profile()
+_p_open["enter"]["recover_esc"] = 1
+_r_open = df.DungeonRunner(_g_open, _p_open, log=lambda _s: None)
 _r_open._last_map_frame = make_frame()      # 当前还是同一张地图 → 应该 ESC
 _r_open.recover_ui("自检-地图还开着")
 check("回收界面：地图还开着 → 按 ESC",

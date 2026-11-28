@@ -306,6 +306,7 @@ check("进本失败 → 本轮失败", r5.run_round() is False)
 # ---- 2c) 点完地图点位要关地图 -------------------------------------
 g6 = FakeGame()
 p6 = build_profile()
+p6["cross"]["close_map_after_click"] = True   # 该功能现在默认关，用例里显式打开
 r6 = dc.CrossRunner(g6, p6, log=lambda _s: None)
 r6.run_steps([{"type": "click", "pt": [0.3, 0.4], "wait": 0.0,
                "open_map": True, "close_map": True}], "去程")
@@ -324,7 +325,9 @@ check("关掉「点完关地图」后不再按 esc",
 
 # 走打怪点 / 打 BOSS 点（基类 _goto）也会关地图
 g8 = FakeGame()
-r8 = dc.CrossRunner(g8, build_profile(), log=lambda _s: None)
+_p8 = build_profile()
+_p8["cross"]["close_map_after_click"] = True
+r8 = dc.CrossRunner(g8, _p8, log=lambda _s: None)
 r8._goto([0.3, 0.4], 0.2, "测试点")
 _taps8 = [a[1] for a in g8.actions if a[0] == "tap"]
 check("走地图点位（_goto）后也会关地图", _taps8 == ["m", "esc"], str(_taps8))
