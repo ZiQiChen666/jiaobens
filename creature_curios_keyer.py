@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.27.2"
+APP_VERSION = "3.27.3"
 APP_VERSION_DATE = "2026-11-27"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -7462,6 +7462,9 @@ class MainWindow(QMainWindow):
         self._refresh_single_hp_roi_label()
         self._refresh_name_roi_label()
         self._update_multi_controls()
+        # 角色名区域是这时才从 QSettings 读出来的；等本页 4 个名字读完，
+        # 再让扩展页（自动化合 / 跨图）重新读一遍名字。
+        QTimer.singleShot(1500, self._refresh_dungeon_tab)
 
     @staticmethod
     def _parse_int_setting(value) -> Optional[int]:

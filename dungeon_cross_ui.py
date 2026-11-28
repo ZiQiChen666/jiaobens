@@ -189,9 +189,17 @@ class CrossTab(QWidget):
         self._stop_all_multi()
 
     def _refresh_all(self) -> None:
-        """绑定窗口变化后主窗口会调这个。"""
+        """绑定窗口变化 / 点「刷新」时调：重新读窗口、映射、角色名。"""
+        try:
+            self._load_ui()
+        except Exception:
+            pass
         try:
             self._refresh_multi_windows()
+        except Exception:
+            pass
+        try:
+            self._refresh_multi_mappings()
         except Exception:
             pass
 
@@ -205,7 +213,8 @@ class CrossTab(QWidget):
         self.lbl_window.setWordWrap(True)
         btn = QPushButton("刷新")
         btn.setFixedWidth(80)
-        btn.clicked.connect(self._load_ui)
+        btn.setToolTip("重新读取窗口列表 + 角色名")
+        btn.clicked.connect(self._refresh_all)
         row.addWidget(self.lbl_window, 1)
         row.addWidget(btn)
         return box
@@ -744,9 +753,9 @@ class CrossTab(QWidget):
             return
         roi = getattr(self.host, "_name_roi_norm", None)
         if not roi:
-            title = self.multi_combos[index].currentText()
-            label.setText(f"角色: {title.split(' [0x')[0][:12]}")
-            label.setToolTip("主界面还没框选「角色名区域」，先用窗口标题显示")
+            label.setText("角色: 未设置区域")
+            label.setStyleSheet("color: #ffb454;")
+            label.setToolTip("去「多开挂机」页点「框选角色名区域」，框一次就行")
             return
         if win32gui and win32gui.IsIconic(int(hwnd)):
             label.setText("角色: 窗口最小化")
@@ -794,19 +803,40 @@ class CrossTab(QWidget):
             self._log(f"刷新窗口失败：{exc}")
             return
         wins = sorted(wins, key=lambda item: (item[1], item[0]))
+        found = {int(hwnd) for hwnd, _title in wins}
+        used: set = set()
+        # 第一遍：保留每行原来选的窗口（如果还在）
         for combo in self.multi_combos:
             keep = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
+            combo.addItem("（请选择窗口）", None)
             for hwnd, title in wins:
                 combo.addItem(f"{title} [0x{int(hwnd):X}]", int(hwnd))
-            idx = combo.findData(keep) if keep else -1
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
+            desired = int(keep) if keep is not None else None
+            if desired is not None and desired in found and desired not in used:
+                idx = combo.findData(desired)
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+                used.add(desired)
+            else:
+                combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        # 第二遍：空行自动填上还没被占用的窗口（每行一个）
+        free = [int(hwnd) for hwnd, _title in wins if int(hwnd) not in used]
+        for combo in self.multi_combos:
+            if combo.currentData() is not None or not free:
+                continue
+            hwnd = free.pop(0)
+            combo.blockSignals(True)
+            idx = combo.findData(hwnd)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+        # 读名字
         for i in range(len(self.multi_combos)):
             if self.multi_combos[i].currentData():
                 self._refresh_slot_name(i)
+            else:
+                self.multi_names[i].setText("角色: --")
 
     def _refresh_multi_mappings(self) -> None:
         combos = getattr(self, "multi_map_combos", None)

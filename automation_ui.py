@@ -896,9 +896,9 @@ class AutomationTab(QWidget):
             return
         roi = getattr(self.host, "_name_roi_norm", None)
         if not roi:
-            title = self.multi_combos[index].currentText()
-            label.setText(f"角色: {title.split(' [0x')[0][:12]}")
-            label.setToolTip("主界面还没框选「角色名区域」，先用窗口标题显示")
+            label.setText("角色: 未设置区域")
+            label.setStyleSheet("color: #ffb454;")
+            label.setToolTip("去「多开挂机」页点「框选角色名区域」，框一次就行")
             return
         if win32gui and win32gui.IsIconic(int(hwnd)):
             label.setText("角色: 窗口最小化")
