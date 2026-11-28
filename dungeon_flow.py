@@ -949,34 +949,34 @@ class WinGame:
             return False
 
     def click_norm(self, point, keep_cursor: bool = False) -> bool:
-        """按「整个窗口」的归一化坐标点击（和标定截图用的坐标系一致）。
+        """按**客户区**归一化坐标点击（和标定截图用的同一个坐标系）。
 
-        坑：capture_client_bgra 虽然叫 client，其实截的是**整窗**（含标题栏/左边框），
-        标定出来的点是「整窗归一化」；以前这里却用 GetClientRect（客户区）换算，
-        于是每次点击都往上偏一个标题栏（约 31px / 4%）、往左偏 8px，
-        地图上就落到别的坐标 → 人物乱走。
+        重要：`capture_client_bgra` 虽然用 PrintWindow 抓了整个窗口，
+        但最后会**裁成客户区**再返回（见它里面的 ox/oy + cw/ch 裁剪），
+        所以标定截图 / 框选得到的是「客户区归一化坐标」。
+
+        v3.26.4 曾误以为截图是整窗，改成用 GetWindowRect 换算 → 每次点击
+        都偏一个标题栏（上边 31px、左边 8px 的量级），标定点就又点不准了。
+        这里改回客户区换算：客户区原点 + 归一化 × 客户区宽高。
         """
         if not point:
             return False
         try:
-            left, top, right, bottom = win32gui.GetWindowRect(self.hwnd)
-        except Exception as exc:
-            self.last_error = f"取窗口矩形失败：{exc}"
-            return False
-        win_w, win_h = int(right - left), int(bottom - top)
-        if win_w <= 0 or win_h <= 0:
-            return False
-        sx = int(left + round(float(point[0]) * win_w))
-        sy = int(top + round(float(point[1]) * win_h))
-        sx = max(int(left) + 1, min(int(right) - 2, sx))
-        sy = max(int(top) + 1, min(int(bottom) - 2, sy))
-        try:
             cl, ct = win32gui.ClientToScreen(self.hwnd, (0, 0))
-            cx, cy = int(sx - cl), int(sy - ct)
-        except Exception:
-            cx, cy = 0, 0
+            _l, _t, cw, ch = win32gui.GetClientRect(self.hwnd)
+            cw, ch = int(cw), int(ch)
+        except Exception as exc:
+            self.last_error = f"取客户区失败：{exc}"
+            return False
+        if cw <= 0 or ch <= 0:
+            return False
+        cx = int(round(float(point[0]) * cw))
+        cy = int(round(float(point[1]) * ch))
+        cx = max(1, min(cw - 2, cx))
+        cy = max(1, min(ch - 2, cy))
+        sx, sy = int(cl) + cx, int(ct) + cy
         if self.dry:
-            self.log(f"[DRY] click window({sx},{sy}) client({cx},{cy})")
+            self.log(f"[DRY] click client({cx},{cy}) screen({sx},{sy})")
             return True
         if self.force_grab or self.click_real():
             # 标定点位一律用真实鼠标：切前台 → 移光标点一下 → 光标/前台还原。
@@ -992,7 +992,7 @@ class WinGame:
 
     def _grab_click(self, x: int, y: int, keep_cursor: bool = False,
                     borrow: bool = False) -> bool:
-        """真实鼠标点击。x/y 是**屏幕坐标**（click_norm 已按整窗换算好）。
+        """真实鼠标点击。x/y 是**屏幕坐标**（click_norm 已按客户区换算好）。
 
         borrow=True：临时把游戏切到前台、借光标点一下，点完把光标和前台还回去。
         这是标定点位的默认方式；后台 PostMessage 在有的游戏里会点歪，

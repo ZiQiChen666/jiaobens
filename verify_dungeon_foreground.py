@@ -99,14 +99,12 @@ else:
     coords = [(g[2] & 0xFFFF, (g[2] >> 16) & 0xFFFF) for g in clicks]
 check("真实鼠标点击成功返回", ok_click)
 check("窗口收到真实左键按下", bool(clicks), str(got))
-cur = win32api.GetCursorPos()
-if abs(cur[0] - screen_pt[0]) > 20 or abs(cur[1] - screen_pt[1]) > 20:
-    print(f"SKIP 落点校验：光标已被移开（你在用鼠标）{cur} vs {screen_pt}")
-else:
-    near = [(abs(c[0] - expect[0]) <= 20 and abs(c[1] - expect[1]) <= 20)
-            for c in coords]
-    check("点击落点正确（真实鼠标，允许 ±20px）", any(near),
-          f"期望{expect} 实际{coords}")
+# 现在 click_norm 默认「借光标点一下就还原」，所以光标不在目标点也正常；
+# 落点直接看窗口实际收到的 WM_LBUTTONDOWN 客户区坐标。
+near = [(abs(c[0] - expect[0]) <= 20 and abs(c[1] - expect[1]) <= 20)
+        for c in coords]
+check("点击落点正确（真实鼠标，允许 ±20px）", any(near),
+      f"期望{expect} 实际{coords}")
 check("真实按下+松开都有", any(g[0] == win32con.WM_LBUTTONUP for g in got))
 
 # 3) 真实按键

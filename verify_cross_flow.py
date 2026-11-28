@@ -356,7 +356,7 @@ check("试跑回程：先自动退本，再走回程点，最后回打怪点",
 check("试跑回程日志写明回到打怪点",
       any("试跑回程完成" in l for l in logs_tb), str(logs_tb[-3:]))
 
-# ---- 2e) 鼠标宏：真实鼠标回放 + 优先于步骤 --------------------------
+# ---- 2e) 鼠标宏：可回放，但标定点优先（宏不再覆盖标定点）-------------
 p_mac = build_profile()
 p_mac["cross"]["go_macro"] = {"speed": 1.0, "meta": {}, "events": [
     {"type": "key_down", "t": 0.0, "name": "m"},
@@ -397,14 +397,17 @@ check("宏里的点击/按键都执行了",
       ("tap", "m") in g9.actions
       and ("click", (0.33, 0.44)) in g9.actions, str(g9.actions[:6]))
 
-# 有宏时一轮不再走步骤点位
+# 有标定点时一轮优先走标定点，不再被旧鼠标宏覆盖
 g10 = FakeGame()
-r10 = dc.CrossRunner(g10, p_mac, log=lambda _s: None)
+logs10 = []
+r10 = dc.CrossRunner(g10, p_mac, log=logs10.append)
 r10.fatigue_check = lambda **_kw: (-700, 1000, "")
 r10.run_round()
 _clicks10 = [a[1] for a in g10.actions if a[0] == "click"]
-check("有宏时去程走宏点（不点步骤里的 PT_GO）",
-      (0.33, 0.44) in _clicks10 and PT_GO not in _clicks10, str(_clicks10))
+check("有标定点时优先走标定点（不再点宏里的点）",
+      PT_GO in _clicks10 and (0.33, 0.44) not in _clicks10, str(_clicks10))
+check("日志写明标定点优先、忽略鼠标宏",
+      any("忽略鼠标宏录制" in l for l in logs10), str(logs10[-8:]))
 
 # ---- 2f) 骑乘：去程/回程前都会检查 --------------------------------
 g11 = FakeGame()

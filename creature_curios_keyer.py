@@ -1695,9 +1695,9 @@ class MacroRecorder:
         except Exception:
             self._screen_size = (0, 0)
         try:
-            gl, gt, gr, gb = win32gui.GetWindowRect(self.game_hwnd)
-            cl, ct = int(gl), int(gt)
-            cw, ch = int(gr - gl), int(gb - gt)
+            cl, ct = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
+            _l, _t, cw, ch = win32gui.GetClientRect(self.game_hwnd)
+            cw, ch = int(cw), int(ch)
             self._client_rect = [int(cl), int(ct), int(cl + cw), int(ct + ch)]
             self._client_size = [cw, ch]
             try:
@@ -1830,9 +1830,9 @@ class MacroRecorder:
 
     def meta(self) -> dict:
         return {
-            # 新录制的 nx/ny 按**整窗**归一化，回放要靠这个标记选坐标系；
-            # 没有该字段的是老录制（客户区归一化），继续按客户区回放。
-            "coord": "window",
+            # 录制的 nx/ny 按**客户区**归一化（和标定截图一致）；
+            # 回放靠这个标记选坐标系，老录制（无该字段）也按客户区回放。
+            "coord": "client",
             "screen": [int(self._screen_size[0]), int(self._screen_size[1])],
             "client_rect": [int(v) for v in self._client_rect],
             "client_size": [int(v) for v in self._client_size],
@@ -1844,14 +1844,15 @@ class MacroRecorder:
         }
 
     def _norm_point(self, x: int, y: int) -> Optional[tuple[float, float]]:
-        """把屏幕坐标换算成**整个窗口**的归一化坐标 (0~1)。
+        """把屏幕坐标换算成**客户区**归一化坐标 (0~1)。
 
-        必须和 click_norm / 标定截图用同一个坐标系：截图截的是整窗（含标题栏），
-        click_norm 也按整窗换算；这里如果按客户区算，回放就会偏一个标题栏。
+        必须和 click_norm / 标定截图用同一个坐标系：capture_client_bgra
+        截图后裁成客户区，click_norm 也按客户区换算；这里按客户区算才一致。
         """
         try:
-            left, top, right, bottom = win32gui.GetWindowRect(self.game_hwnd)
-            w, h = int(right - left), int(bottom - top)
+            left, top = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
+            _l, _t, w, h = win32gui.GetClientRect(self.game_hwnd)
+            w, h = int(w), int(h)
             if w <= 0 or h <= 0:
                 return None
             nx = (float(x) - float(left)) / float(w)
@@ -1876,9 +1877,11 @@ class MacroRecorder:
             return float(self._events[-1]["t"]) if self._events else 0.0
 
     def _inside_game(self, x: int, y: int) -> bool:
-        # 每次取当前窗口 rect，录制中轻微移动/改大小也不会用旧范围误判。
+        # 每次取当前客户区 rect（屏幕坐标），录制中轻微移动/改大小也不会误判。
         try:
-            left, top, right, bottom = win32gui.GetWindowRect(self.game_hwnd)
+            left, top = win32gui.ClientToScreen(self.game_hwnd, (0, 0))
+            _l, _t, cw, ch = win32gui.GetClientRect(self.game_hwnd)
+            right, bottom = int(left + cw), int(top + ch)
             self._game_rect = (left, top, right, bottom)
         except Exception:
             left, top, right, bottom = self._game_rect
@@ -2203,10 +2206,10 @@ class MacroPlayer(QThread):
             return "?"
 
     def _coord_space(self) -> str:
-        """录制用的坐标系：新录制存的是整窗归一化（window），
+        """录制用的坐标系：新录制按**客户区**归一化（client）。
 
-        老录制存的是客户区归一化（client）。回放必须用同一个坐标系，
-        否则会偏一个标题栏（约 31px）——和 v3.26.4 修地图点走偏是同一个坑。
+        兼容 v3.26.5 留下的 coord="window" 旧宏（那时误以为截图是整窗）；
+        没有 coord 字段的老录制也按客户区回放。回放必须和录制用同一坐标系。
         """
         meta = self.meta or {}
         return ("window" if str(meta.get("coord") or "").lower() == "window"

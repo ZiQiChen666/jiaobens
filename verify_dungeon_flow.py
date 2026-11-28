@@ -1343,15 +1343,18 @@ check("OCR 慢 0.3s 也不拖累挂机（3 秒挂机 < 1.5 秒真实耗时）",
 check("挂机中途照样在按 A",
       any(a == ("tap", "a") for a in g_slow.actions))
 
-# ---- 点击坐标：标定截图是「整窗」，点击也必须按整窗换算 --------------
-# 实测：window 1296x759 里，客户区从 (8,31) 开始、尺寸 1280x720。
-# 以前按客户区换算 → 每次点击往上偏 31px、往左偏 8px（地图上就乱走）。
+# ---- 点击坐标：截图是「客户区」，点击也必须按客户区换算 --------------
+# capture_client_bgra 会把 PrintWindow 的整窗图裁成客户区再返回，
+# 所以标定点是客户区归一化；click_norm 必须 ClientToScreen + GetClientRect。
+# 模拟 window 1296x759、客户区 1280x720、客户区原点(108,231)=窗口(100,200)+(8,31)。
 _rec = []
 _orig_post = df.app.post_click_client
 _orig_rect = df.win32gui.GetWindowRect
+_orig_client = df.win32gui.GetClientRect
 _orig_c2s = df.win32gui.ClientToScreen
-df.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)   # 1296x759
-df.win32gui.ClientToScreen = lambda hwnd, pt: (108, 231)         # 客户区原点
+df.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)
+df.win32gui.GetClientRect = lambda hwnd: (0, 0, 1280, 720)
+df.win32gui.ClientToScreen = lambda hwnd, pt: (108 + int(pt[0]), 231 + int(pt[1]))
 df.app.post_click_client = lambda hwnd, x, y: _rec.append((x, y)) or True
 try:
     g_c = df.WinGame(12345, {"allow_grab": False, "input_mode": "background",
@@ -1361,11 +1364,12 @@ try:
 finally:
     df.app.post_click_client = _orig_post
     df.win32gui.GetWindowRect = _orig_rect
+    df.win32gui.GetClientRect = _orig_client
     df.win32gui.ClientToScreen = _orig_c2s
-check("后台点击：0.5/0.5 → 整窗(748,580) → 客户区(640,349)",
-      ok_c is True and _rec == [(640, 349)], str(_rec))
+check("后台点击：0.5/0.5 → 客户区(640,360)",
+      ok_c is True and _rec == [(640, 360)], str(_rec))
 
-# 默认 click_mode=real：即使输入模式选了「纯后台」，标定点也走真实鼠标
+# 默认 click_mode=real：即使输入模式选「纯后台」，标定点也走真实鼠标
 # （后台 PostMessage 在有的游戏里点歪，角色就“跑乱”）
 _rec3 = []
 _orig_gcp = df.win32api.GetCursorPos
@@ -1373,6 +1377,8 @@ _orig_set3 = df.win32api.SetCursorPos
 _orig_evt3 = df.win32api.mouse_event
 _orig_fg3 = df.win32gui.GetForegroundWindow
 df.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)
+df.win32gui.GetClientRect = lambda hwnd: (0, 0, 1280, 720)
+df.win32gui.ClientToScreen = lambda hwnd, pt: (108 + int(pt[0]), 231 + int(pt[1]))
 df.win32gui.GetForegroundWindow = lambda: 12345
 df.win32api.GetCursorPos = lambda: (5, 6)
 df.win32api.SetCursorPos = lambda pt: _rec3.append((int(pt[0]), int(pt[1]))) or True
@@ -1389,17 +1395,20 @@ finally:
     df.win32api.mouse_event = _orig_evt3
     df.win32gui.GetForegroundWindow = _orig_fg3
     df.win32gui.GetWindowRect = _orig_rect
+    df.win32gui.GetClientRect = _orig_client
+    df.win32gui.ClientToScreen = _orig_c2s
 check("纯后台输入模式：标定点默认仍用真实鼠标（点完还原光标）",
-      ok_c3 is True and _rec3[:1] == [(424, 390)] and _rec3[-1] == (5, 6),
+      ok_c3 is True and _rec3[:1] == [(428, 411)] and _rec3[-1] == (5, 6),
       str(_rec3))
 
-# 真实鼠标：直接点「整窗换算出来的屏幕坐标」
+# 真实鼠标：客户区归一化 → 屏幕坐标
 _rec2 = []
 _orig_set = df.win32api.SetCursorPos
 _orig_mouse = df.win32api.mouse_event
 _orig_fg = df.win32gui.GetForegroundWindow
 df.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)
-df.win32gui.ClientToScreen = lambda hwnd, pt: (108, 231)
+df.win32gui.GetClientRect = lambda hwnd: (0, 0, 1280, 720)
+df.win32gui.ClientToScreen = lambda hwnd, pt: (108 + int(pt[0]), 231 + int(pt[1]))
 df.win32gui.GetForegroundWindow = lambda: 12345
 df.win32api.SetCursorPos = lambda pt: _rec2.append((int(pt[0]), int(pt[1]))) or True
 df.win32api.mouse_event = lambda *a: None
@@ -1413,19 +1422,26 @@ finally:
     df.win32api.mouse_event = _orig_mouse
     df.win32gui.GetForegroundWindow = _orig_fg
     df.win32gui.GetWindowRect = _orig_rect
+    df.win32gui.GetClientRect = _orig_client
     df.win32gui.ClientToScreen = _orig_c2s
-check("真实鼠标：0.25/0.25 → 屏幕(424,390)", ok_c2 is True and _rec2[0] == (424, 390),
+check("真实鼠标：0.25/0.25 → 屏幕(428,411)", ok_c2 is True and _rec2[0] == (428, 411),
       str(_rec2[:2]))
 
-# 鼠标宏录制的坐标也要按「整窗」归一化，否则回放会偏一个标题栏
+# 鼠标宏录制也要按「客户区」归一化（和截图/点击一致）
 _orig_gwr2 = df.app.win32gui.GetWindowRect
+_orig_gcr2 = df.app.win32gui.GetClientRect
+_orig_c2s2 = df.app.win32gui.ClientToScreen
 df.app.win32gui.GetWindowRect = lambda hwnd: (100, 200, 1396, 959)
+df.app.win32gui.GetClientRect = lambda hwnd: (0, 0, 1280, 720)
+df.app.win32gui.ClientToScreen = lambda hwnd, pt: (108 + int(pt[0]), 231 + int(pt[1]))
 try:
     _rec_macro = df.app.MacroRecorder(12345)
-    _pt_macro = _rec_macro._norm_point(100 + 648, 200 + 380)   # 窗口正中心
+    _pt_macro = _rec_macro._norm_point(108 + 640, 231 + 360)   # 客户区正中心
 finally:
     df.app.win32gui.GetWindowRect = _orig_gwr2
-check("鼠标宏录制坐标按整窗归一化（中心 → 0.5/0.5）",
+    df.app.win32gui.GetClientRect = _orig_gcr2
+    df.app.win32gui.ClientToScreen = _orig_c2s2
+check("鼠标宏录制坐标按客户区归一化（中心 → 0.5/0.5）",
       _pt_macro is not None
       and abs(_pt_macro[0] - 0.5) < 0.01 and abs(_pt_macro[1] - 0.5) < 0.01,
       str(_pt_macro))

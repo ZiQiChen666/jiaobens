@@ -455,16 +455,28 @@ class CrossRunner(df.DungeonRunner):
         return True
 
     def run_forward_path(self) -> bool:
+        # 标定点优先：只要配了路径步骤，就走标定点（真实鼠标），
+        # 不再让旧的鼠标宏录制默默把标定点覆盖掉（这是“标定点不生效/不准”的一个原因）。
+        steps = self.cross().get("go_steps") or []
+        if steps:
+            if self.has_macro("go"):
+                self.log("去程：已配置标定点 → 优先用标定点（忽略鼠标宏录制）")
+            return self.run_steps(steps, "去程")
         if self.has_macro("go"):
-            self.log("去程：用鼠标宏回放（不用后台）")
+            self.log("去程：没有标定点 → 用鼠标宏回放")
             return self.play_macro("go")
-        return self.run_steps(self.cross().get("go_steps"), "去程")
+        return self.run_steps([], "去程")
 
     def run_back_path(self) -> bool:
+        steps = self.cross().get("back_steps") or []
+        if steps:
+            if self.has_macro("back"):
+                self.log("回程：已配置标定点 → 优先用标定点（忽略鼠标宏录制）")
+            return self.run_steps(steps, "回程")
         if self.has_macro("back"):
-            self.log("回程：用鼠标宏回放（不用后台）")
+            self.log("回程：没有标定点 → 用鼠标宏回放")
             return self.play_macro("back")
-        return self.run_steps(self.cross().get("back_steps"), "回程")
+        return self.run_steps([], "回程")
 
     # ---- ① 图2 挂机 ----
     def farm_loop(self, already_there: bool = False) -> bool:
@@ -512,11 +524,8 @@ class CrossRunner(df.DungeonRunner):
                        for s in go_steps + back_steps)
         self.log("=== 图2 → 图1：走「去程路径」===")
         self.ensure_mount()
-        if self.has_macro("go"):
-            if not self.run_forward_path():
-                return self._failed("去程宏回放失败")
-        elif not self.run_steps(go_steps, "去程"):
-            return self._failed("去程路径失败")
+        if not self.run_forward_path():
+            return self._failed("去程失败")
         if bool(crop.get("auto_enter", True)) and not has_enter:
             self.log("=== 到图1：自动进入副本 ===")
             if not self.enter_dungeon():
@@ -531,11 +540,8 @@ class CrossRunner(df.DungeonRunner):
                 return self._failed("退出副本失败")
         self.log("=== 图1 → 图2：走「回程路径」===")
         self.ensure_mount()
-        if self.has_macro("back"):
-            if not self.run_back_path():
-                return self._failed("回程宏回放失败")
-        elif not self.run_steps(back_steps, "回程"):
-            return self._failed("回程路径失败")
+        if not self.run_back_path():
+            return self._failed("回程失败")
         if bool(crop.get("back_to_farm", True)):
             point = self.current_farm_point()
             if point and point.get("pt"):
@@ -557,10 +563,7 @@ class CrossRunner(df.DungeonRunner):
             self.log("=== 试跑去程（图2 → 图1）===")
             steps = crop.get("go_steps") or []
             self.ensure_mount()
-            if self.has_macro("go"):
-                if not self.run_forward_path():
-                    return self._failed("试跑去程失败")
-            elif not self.run_steps(steps, "去程"):
+            if not self.run_forward_path():
                 return self._failed("试跑去程失败")
             has_enter = any(str(s.get("type")) == "enter" for s in steps)
             if bool(crop.get("auto_enter", True)) and not has_enter:
@@ -577,10 +580,7 @@ class CrossRunner(df.DungeonRunner):
             if not self.exit_dungeon():
                 return self._failed("试跑：退出副本失败")
         self.ensure_mount()
-        if self.has_macro("back"):
-            if not self.run_back_path():
-                return self._failed("试跑回程失败")
-        elif not self.run_steps(steps, "回程"):
+        if not self.run_back_path():
             return self._failed("试跑回程失败")
         if bool(crop.get("back_to_farm", True)):
             point = self.current_farm_point()
