@@ -1208,6 +1208,8 @@ class DungeonRunner:
         self.stats = {"ok": 0, "fail": 0, "failed_streak": 0}
         self.stopped = False
         self._last_frame = None
+        self._last_map_frame = None    # 最近一次“地图开着”的截图
+        self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
         # 开打时拍下来的「BOSS 血量图标」基准；图标没了就判死
@@ -1233,8 +1235,7 @@ class DungeonRunner:
 
     # -- 日志 / 工具 --
     def log(self, text: str) -> None:
-        prefix = getattr(self.game, "prefix", "") or ""
-        self._log(f"{prefix}[副本] {text}")
+        self._log(f"{self.log_tag} {text}")
 
     def _stopping(self) -> bool:
         if self.stop_event is not None and self.stop_event.is_set():
@@ -1754,6 +1755,8 @@ class DungeonRunner:
         self.game.tap(key)
         self.game.sleep(0.8)
         after = self.grab()
+        if after is not None:
+            self._last_map_frame = after   # 记住“地图开着”的样子
         if before is not None and after is not None:
             diff = self.frame_diff(before, after)
             flag = "（画面几乎没变，地图可能没开）" if diff < 0.02 else ""
@@ -1769,6 +1772,20 @@ class DungeonRunner:
         esc_times = max(0, int(enter.get("recover_esc", 1) or 0))
         if reason:
             self.log(f"回收界面：{reason}")
+        # 只有“画面还像地图”才按 ESC；否则这一下 ESC 会把设置菜单打开。
+        ref = getattr(self, "_last_map_frame", None)
+        if esc_times <= 0 or ref is None:
+            self.log("回收界面：没有地图参考 / 已关闭 → 跳过 ESC（避免打开设置）")
+            self.gap("回收界面后缓冲")
+            return
+        fr = self.grab()
+        diff = self.frame_diff(ref, fr) if fr is not None else 1.0
+        if diff >= 0.20:
+            self.log(f"回收界面：当前画面和地图差异 {diff:.2f} → 没有开着的界面，"
+                     "跳过 ESC（避免打开设置）")
+            self.gap("回收界面后缓冲")
+            return
+        self.log(f"回收界面：画面还像地图（差异 {diff:.2f}）→ 按 ESC")
         for i in range(esc_times):
             if self._stopping():
                 return

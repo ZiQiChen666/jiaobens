@@ -1571,6 +1571,31 @@ check("正常彩色画面不会乱按 ESC",
       and not any(a == ("tap", "esc") for a in _g_col.actions),
       str(_g_col.actions))
 
+# 回收界面：只在地图还开着时才按 ESC，否则不要盲按（会打开设置）
+_g_noref = FakeGame()
+_r_noref = df.DungeonRunner(_g_noref, build_profile(), log=lambda _s: None)
+_r_noref._last_map_frame = None
+_r_noref.recover_ui("自检-无参考")
+check("回收界面：没有地图参考 → 不按 ESC",
+      not any(a == ("tap", "esc") for a in _g_noref.actions),
+      str(_g_noref.actions))
+
+_g_closed = _GrayGame(_colorful_frame())
+_r_closed = df.DungeonRunner(_g_closed, build_profile(), log=lambda _s: None)
+_r_closed._last_map_frame = make_frame()   # 当前已回游戏画面，差异大
+_r_closed.recover_ui("自检-地图已关")
+check("回收界面：地图已关 → 不按 ESC",
+      not any(a == ("tap", "esc") for a in _g_closed.actions),
+      str(_g_closed.actions))
+
+_g_open = _SameFrameGame()
+_r_open = df.DungeonRunner(_g_open, build_profile(), log=lambda _s: None)
+_r_open._last_map_frame = make_frame()      # 当前还是同一张地图 → 应该 ESC
+_r_open.recover_ui("自检-地图还开着")
+check("回收界面：地图还开着 → 按 ESC",
+      any(a == ("tap", "esc") for a in _g_open.actions),
+      str(_g_open.actions))
+
 # ---- 多开不互相卡节奏：OCR 抢不到锁就跳过，不挡攻击 ----
 check("能识别「多开的兄弟窗口」标题",
       df.is_game_title("CreatureCurios - 冰牙鲨鱼") is True

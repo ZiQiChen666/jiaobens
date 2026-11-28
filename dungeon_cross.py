@@ -359,6 +359,7 @@ class CrossRunner(df.DungeonRunner):
                  stop_event=None, verbose: bool = False):
         super().__init__(game, profile, log=log,
                          stop_event=stop_event, verbose=verbose)
+        self.log_tag = "[跨图]"
         self._at_farm = False
 
     # ---- 小工具 ----
@@ -384,9 +385,17 @@ class CrossRunner(df.DungeonRunner):
 
     def open_map(self) -> None:            # 用跨图自己的开图键
         key = self.map_key()
-        self.log(f"按「{key}」开地图")
+        before = self.grab()
+        self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
         self.game.tap(key)
         self.game.sleep(0.8)
+        after = self.grab()
+        if after is not None:
+            self._last_map_frame = after
+        if before is not None and after is not None:
+            diff = self.frame_diff(before, after)
+            flag = "（画面几乎没变，地图可能没开）" if diff < 0.02 else ""
+            self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def close_map(self, force: bool = False, reference=None) -> None:
         """点完点位把地图关掉（不然一直挂着地图，人物不走/点不到东西）。
@@ -398,16 +407,24 @@ class CrossRunner(df.DungeonRunner):
         crop = self.cross()
         if not force and not bool(crop.get("close_map_after_click", True)):
             return
-        diff = None
+        key = str(crop.get("close_key") or "esc")
+        # 只有“画面还像地图”才按 ESC；点完地图如果已经自动关图，
+        # 再按 ESC 会把设置菜单打开（之前 0.10 阈值太敏感，0.09~0.13
+        # 其实是地图还开着、只是标记动了，所以阈值放到 0.20）。
         if reference is not None:
+            self.game.sleep(0.40)          # 等画面稳定，再看地图关没关
             fr = self.grab()
             if fr is not None:
                 diff = self.frame_diff(reference, fr)
-        key = str(crop.get("close_key") or "esc")
-        # 恢复成一直按关图键（之前根据画面差异跳过 ESC，结果地图没关、
-        # 下一步再按 M 反而把地图关掉，点击落到世界 → 角色走丢）
-        self.log(f"关地图：按「{key}」"
-                 + (f"（点完画面差异 {diff:.2f}）" if diff is not None else ""))
+                if diff >= 0.20:
+                    self.log(f"关地图：点完画面差异 {diff:.2f}（地图已自动关）"
+                             "→ 跳过 ESC（避免打开设置）")
+                    return
+                self.log(f"关地图：画面还像地图（差异 {diff:.2f}）→ 按「{key}」")
+            else:
+                self.log(f"关地图：截图失败 → 按「{key}」")
+        else:
+            self.log(f"关地图：没有地图参考 → 按「{key}」")
         self.game.tap(key)
         self.game.sleep(0.35)
         self.log_gray_probe("关地图ESC后")
