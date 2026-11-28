@@ -1321,8 +1321,14 @@ class DungeonRunner:
                           "退出游戏", "按键设置", "音量", "界面设置")
 
     def looks_like_settings_text(self, text) -> bool:
+        """注意：不能只看 “设置” 两个字——疲劳提示里本身就带“设置”
+        （OCR 会把背后的设置按钮一起读进来），之前就因此误按了 ESC。
+        """
         t = str(text or "")
-        return any(k in t for k in self.SETTINGS_TEXT_KEYS)
+        if any(k in t for k in ("疲劳", "击杀", "掉落", "经验", "血量")):
+            return False
+        return any(k in t for k in ("音效", "画质", "分辨率", "返回游戏",
+                                    "退出游戏", "音量", "按键设置", "界面设置"))
 
     def detect_settings_by_ocr(self, where: str = "") -> bool:
         """OCR 看一下疲劳区域：读到“设置/音效…”才按 ESC（有证据才按）。"""
@@ -3138,9 +3144,6 @@ class DungeonRunner:
 
         self._hp_ocr_logged = False
         self.release_focus()
-        # 开打前先看一眼：如果设置界面已经开着（上次 ESC 按出来的），
-        # OCR 读到“设置”就退出去；没证据不按。
-        self.detect_settings_by_ocr(f"{desc}开始前")
         self.log(f"{desc}：{seconds:.0f}s（喝药 {potion_every:.0f}s / "
                  f"拾取 {pickup_every:.0f}s）")
         if hp_threshold > 0 and farm.get("hp_roi"):
@@ -3351,13 +3354,6 @@ class DungeonRunner:
                 last_msg = msg
                 if cur is not None:
                     got = (cur, mx, msg)
-                    break
-                # OCR 明确读到“设置/系统菜单”字样 → 这不是盲按，是看到了才按
-                if self.looks_like_settings_text(msg):
-                    self.log(f"OCR 读到设置界面（{str(msg)[:40]}）"
-                             " → 按 ESC 退出（有证据才按）")
-                    self.game.tap("esc")
-                    self.game.sleep(0.45)
                     break
             # 松开：光标/前台还给你
             fn = getattr(self.game, "release_hold", None)
