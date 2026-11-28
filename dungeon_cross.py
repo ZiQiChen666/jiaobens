@@ -51,6 +51,8 @@ def default_profile() -> dict:
         # 图1 → 图2 的路径（按顺序执行，跑完自动点选中的打怪点）
         "back_steps": [],
         "back_to_farm": True,
+        # 每打完一轮 BOSS 放一次仓库（同副本流程：仓库图标 → 一键放入 → 2 次 ESC）
+        "warehouse_each_boss": True,
         # 鼠标宏（推荐：录一段点击/按键，回放时用真实鼠标）
         "go_macro": {"events": [], "meta": {}, "speed": 1.0},
         "back_macro": {"events": [], "meta": {}, "speed": 1.0},
@@ -212,6 +214,8 @@ def normalize(profile: dict) -> dict:
         crop[mk] = {"events": events,
                     "meta": raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
                     "speed": speed}
+    crop["warehouse_each_boss"] = bool(
+        crop.get("warehouse_each_boss", True))
     crop["auto_enter"] = bool(crop.get("auto_enter", True))
     crop["auto_exit"] = bool(crop.get("auto_exit", True))
     crop["close_map_after_click"] = bool(crop.get("close_map_after_click", True))
@@ -262,6 +266,12 @@ def _inherit_from_dungeon(p: dict) -> dict:
     if not fatigue.get("pt") and dun_fat.get("pt"):
         fatigue["pt"] = dun_fat["pt"]
     p["fatigue"] = fatigue
+    # 仓库点位没在这页标 → 沿用副本流程的（仓库图标 / 一键放入 / ESC 次数）
+    wh = p.get("warehouse") or {}
+    dun_wh = dun.get("warehouse") or {}
+    if not (wh.get("icon_pt") and wh.get("deposit_pt")) \
+            and dun_wh.get("icon_pt") and dun_wh.get("deposit_pt"):
+        p["warehouse"] = json.loads(json.dumps(dun_wh))
     return p
 
 
@@ -625,6 +635,10 @@ class CrossRunner(df.DungeonRunner):
                 self.log("=== 打完：自动退出副本 ===")
                 if not self.exit_dungeon():
                     return self._failed("退出副本失败")
+                # 每打完一轮 BOSS 放一次仓库（同副本流程：一键放入 + 2次ESC）
+                if bool(crop.get("warehouse_each_boss", True)):
+                    if not self.deposit_to_warehouse():
+                        return self._failed("放入仓库失败")
             if not (until_high and can_reenter and reps < max_reps):
                 break
             current = self.fatigue_value()
@@ -645,6 +659,10 @@ class CrossRunner(df.DungeonRunner):
         self.ensure_mount()
         if not self.run_back_path():
             return self._failed("回程失败")
+        # 退出副本写在回程步骤里时，回程跑完（已退出副本）再放一次仓库
+        if has_exit and bool(crop.get("warehouse_each_boss", True)):
+            if not self.deposit_to_warehouse():
+                return self._failed("放入仓库失败")
         if bool(crop.get("back_to_farm", True)):
             point = self.current_farm_point()
             if point and point.get("pt"):

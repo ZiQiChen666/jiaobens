@@ -430,6 +430,8 @@ dc.df.load_profile = lambda *a, **k: {
               "text_roi": [0.1, 0.1, 0.2, 0.2],
               "mount_pt": [0.3, 0.3]},
     "fatigue": {"pt": [0.5, 0.9], "roi": [0.4, 0.05, 0.2, 0.05]},
+    "warehouse": {"enabled": True, "icon_pt": [0.1, 0.2],
+                 "deposit_pt": [0.3, 0.4], "esc_times": 2},
 }
 try:
     p_in = dc._inherit_from_dungeon(dc.default_profile())
@@ -443,6 +445,10 @@ check("疲劳图标/区域也沿用",
       (p_in.get("fatigue") or {}).get("pt") == [0.5, 0.9]
       and bool((p_in.get("fatigue") or {}).get("roi")),
       str(p_in.get("fatigue")))
+check("仓库点位也沿用（仓库图标 / 一键放入）",
+      (p_in.get("warehouse") or {}).get("icon_pt") == [0.1, 0.2]
+      and (p_in.get("warehouse") or {}).get("deposit_pt") == [0.3, 0.4],
+      str(p_in.get("warehouse")))
 
 # ---- 3) 没标 BOSS 点时给出明确失败 --------------------------------
 g2 = FakeGame()
@@ -478,18 +484,19 @@ check("跨图试运行标定点：回程只收「点击」点",
       str(pts_back))
 
 # ---- 4b) 打BOSS直到疲劳 > 上限（没到上限不回去打小怪）----------
-def _boss_runner(until_high=True, fatigue_seq=None, reps=5):
+def _boss_runner(until_high=True, fatigue_seq=None, reps=5, warehouse=True):
     g = FakeGame()
     p = build_profile()
     p["cross"]["auto_enter"] = True
     p["cross"]["auto_exit"] = True
+    p["cross"]["warehouse_each_boss"] = warehouse
     p["enter"]["dungeon_pt"] = [0.10, 0.10]
     p["enter"]["confirm_pt"] = [0.20, 0.20]
     p["loop"]["until_fatigue_high"] = until_high
     p["loop"]["max_boss_reps"] = reps
     logs = []
     r = dc.CrossRunner(g, p, log=logs.append)
-    calls = {"enter": 0, "exit": 0, "fight": 0}
+    calls = {"enter": 0, "exit": 0, "fight": 0, "deposit": 0}
 
     def _enter():
         calls["enter"] += 1
@@ -503,9 +510,14 @@ def _boss_runner(until_high=True, fatigue_seq=None, reps=5):
         calls["fight"] += 1
         return True
 
+    def _deposit():
+        calls["deposit"] += 1
+        return True
+
     r._fight_clones = _fight
     r.enter_dungeon = _enter
     r.exit_dungeon = _exit
+    r.deposit_to_warehouse = _deposit
     r.loot_before_exit = lambda: None
     r.run_forward_path = lambda: True
     r.run_back_path = lambda: True
@@ -525,6 +537,8 @@ check("打BOSS直到上限：没到上限会再进本继续打",
       ok_uh is True and calls_uh["fight"] == 2
       and calls_uh["enter"] == 2 and calls_uh["exit"] == 2,
       str(calls_uh))
+check("每打完一轮BOSS放一次仓库（开循环时每轮都放）",
+      calls_uh["deposit"] == 2, str(calls_uh))
 check("到上限才回图2（日志写清楚）",
       any("> 上限" in l for l in logs_uh), str(logs_uh[-6:]))
 
@@ -535,6 +549,15 @@ check("关掉「直到上限」：打完一只就回（不再进本）",
       ok_off is True and calls_off["fight"] == 1
       and calls_off["enter"] == 1 and calls_off["exit"] == 1,
       str(calls_off))
+check("关掉「直到上限」也照样放一次仓库",
+      calls_off["deposit"] == 1, str(calls_off))
+
+# 关掉「每轮放仓库」→ 一次都不放
+r_nw, calls_nw, _ = _boss_runner(until_high=False, fatigue_seq=[0],
+                                 warehouse=False)
+ok_nw = r_nw.trip_to_boss()
+check("关掉「每轮放仓库」→ 不放仓库",
+      ok_nw is True and calls_nw["deposit"] == 0, str(calls_nw))
 
 # 疲劳读不到 → 不要无限重复，回到挂机点
 r_na, calls_na, logs_na = _boss_runner(until_high=True, fatigue_seq=[None])
@@ -549,6 +572,8 @@ r_cap, calls_cap, _ = _boss_runner(until_high=True, reps=3,
 ok_cap = r_cap.trip_to_boss()
 check("一直不到上限：按上限次数停，不会死循环",
       ok_cap is True and calls_cap["fight"] == 3, str(calls_cap))
+check("连打时每次退出副本都放仓库",
+      calls_cap["deposit"] == 3, str(calls_cap))
 
 # ---- 5) 映射方案：保存 / 切换（以标定为准）---------------------
 p_map = build_profile()

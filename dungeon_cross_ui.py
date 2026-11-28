@@ -483,6 +483,16 @@ class CrossTab(QWidget):
             "不勾：打完一只BOSS就回图2挂机（旧行为）。")
         self.chk_until_high.toggled.connect(self._save_from_ui)
         g.addWidget(self.chk_until_high, 5, 0, 1, 4)
+
+        self.chk_warehouse = QCheckBox(
+            "每打完一轮BOSS放一次仓库（一键放入 + 2次ESC）")
+        self.chk_warehouse.setChecked(True)
+        self.chk_warehouse.setToolTip(
+            "勾选：每次退出副本后，点仓库图标 → 点「一键放入」→ 按 2 次 ESC，\n"
+            "和「副本流程」的放仓库一样。\n"
+            "仓库图标/一键放入点位沿用副本流程 ⑥ 的标定；没标会自动跳过。")
+        self.chk_warehouse.toggled.connect(self._save_from_ui)
+        g.addWidget(self.chk_warehouse, 6, 0, 1, 4)
         return box
 
     def _build_params(self) -> QWidget:
@@ -766,6 +776,8 @@ class CrossTab(QWidget):
             self.spin_boss_count.setValue(max(2, min(9, count)))
             self.chk_until_high.setChecked(
                 bool(loop.get("until_fatigue_high", True)))
+            self.chk_warehouse.setChecked(
+                bool(cross.get("warehouse_each_boss", True)))
 
             # 参数
             f_low = fatigue.get("low")
@@ -1713,6 +1725,8 @@ class CrossTab(QWidget):
         cross = p.setdefault("cross", {})
         cross["auto_enter"] = bool(self.chk_auto_enter.isChecked())
         cross["auto_exit"] = bool(self.chk_auto_exit.isChecked())
+        cross["warehouse_each_boss"] = bool(
+            self.chk_warehouse.isChecked())
         if any(self._macro("go").get("events") or self._macro("back").get("events")):
             # 宏回放要用真实鼠标 → 必须允许借鼠标/前台
             p["allow_grab"] = True
