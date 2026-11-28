@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.27.5"
+APP_VERSION = "3.27.6"
 APP_VERSION_DATE = "2026-11-27"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -186,14 +186,46 @@ RECORD_DEBUG_PATH = os.path.join(_data_folder(), "record_debug.log")
 PLAYER_DEBUG_PATH = os.path.join(_data_folder(), "player_debug.log")
 
 
+MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024   # 单个调试日志最多 2MB
+MAX_SMALL_LOG_BYTES = 512 * 1024        # 小日志（startup/boss/crash）最多 512KB
+
+
+def _cap_file(path: str, max_bytes: int = MAX_DEBUG_LOG_BYTES) -> None:
+    """文件太大就只保留最后一半，防止日志/调试输出无限变大。"""
+    try:
+        size = os.path.getsize(path)
+        if size <= max_bytes:
+            return
+        keep = max(1024, int(max_bytes) // 2)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - keep))
+            data = f.read()
+        cut = data.find(b"\n")
+        if cut >= 0:
+            data = data[cut + 1:]
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def append_capped_text(path: str, text: str,
+                       max_bytes: int = MAX_DEBUG_LOG_BYTES) -> None:
+    """追写文本，写完后超过上限就自动截掉旧的（只留尾巴）。"""
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(text)
+        _cap_file(path, max_bytes)
+    except Exception:
+        pass
+
+
 def append_debug_log(path: str, lines: list[str]) -> None:
     if not lines:
         return
-    try:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(chr(10).join(lines) + chr(10))
-    except Exception:
-        pass
+    append_capped_text(path, chr(10).join(lines) + chr(10))
 
 
 def load_fatigue_roi_norm() -> Optional[tuple[float, float, float, float]]:
@@ -1899,12 +1931,16 @@ class MacroRecorder:
         except Exception:
             return False
 
+    # 录制事件上限：防止一直录下去把内存吃满（正常一段几十秒远用不到）
+    MAX_RECORD_EVENTS = 50000
+
     def _record(self, event: dict, timestamp: float) -> None:
         with self._lock:
             if self._start_time is None:
                 self._start_time = float(timestamp)
             event["t"] = max(0.0, float(timestamp) - self._start_time)
-            self._events.append(event)
+            if len(self._events) < self.MAX_RECORD_EVENTS:
+                self._events.append(event)
 
     def _on_raw_delta(self, dx: int, dy: int) -> None:
         if not self._active:
@@ -2192,11 +2228,7 @@ class MacroPlayer(QThread):
             f"[{datetime.datetime.now().strftime('%H:%M:%S')}] "
             f"[{self.stage}] {text}"
         )
-        try:
-            with open(BOSS_LOG_PATH, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except Exception:
-            pass
+        append_capped_text(BOSS_LOG_PATH, line + "\n", MAX_SMALL_LOG_BYTES)
 
     @staticmethod
     def _fg_info() -> str:
@@ -8029,8 +8061,8 @@ class MainWindow(QMainWindow):
         try:
             path = os.path.join(_data_folder(), "startup.log")
             stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(f"[{stamp}] {text}" + chr(10))
+            append_capped_text(path, f"[{stamp}] {text}" + chr(10),
+                               MAX_SMALL_LOG_BYTES)
         except Exception:
             pass
 
@@ -9335,9 +9367,11 @@ _CRASH_LOG_HANDLE = None
 
 def _install_crash_logging() -> None:
     global _CRASH_LOG_HANDLE
+    crash_path = os.path.join(_data_folder(), "crash.log")
+    _cap_file(crash_path, MAX_SMALL_LOG_BYTES)   # 启动时先清一下旧的
     try:
         _CRASH_LOG_HANDLE = open(
-            os.path.join(_data_folder(), "crash.log"),
+            crash_path,
             "a",
             encoding="utf-8",
             buffering=1,

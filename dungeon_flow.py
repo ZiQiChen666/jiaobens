@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover
 
 PROFILE_NAME = "dungeon_profile.json"
 SNAPSHOT_DIR_NAME = "runs"
-SNAPSHOT_KEEP = 200          # runs 里最多留多少张 png（不然跑一晚上几个 G）
+SNAPSHOT_KEEP = 100          # runs 里最多留多少张 png（不然跑一晚上几个 G）
 DUNGEON_DIR_NAME = "dungeons"
 ACTIVE_NAME_FILE = "dungeon_active.txt"
 
@@ -749,8 +749,8 @@ class WinGame:
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)[:40]
             img.save(os.path.join(self.snapshot_dir, f"{stamp}_{safe}.png"))
             self._snapshot_count += 1
-            if self._snapshot_count % 20 == 0:
-                _prune_snapshots(self.snapshot_dir)
+            # 每次都清一下：多开时每个线程各算各的，只靠 %20 会越攒越多
+            _prune_snapshots(self.snapshot_dir)
         except Exception:
             pass
 
@@ -2380,8 +2380,7 @@ class DungeonRunner:
             img = np.ascontiguousarray(patch[:, :, :3]).astype(np.uint8)
             Image.fromarray(img).save(path)
             self._patch_saved = int(getattr(self, "_patch_saved", 0)) + 1
-            if self._patch_saved % 20 == 0:
-                _prune_snapshots(folder)
+            _prune_snapshots(folder)
             return path
         except Exception as exc:
             self.log(f"区域截图保存失败：{exc}")
@@ -3590,6 +3589,8 @@ def _prune_snapshots(folder: str, keep: int = SNAPSHOT_KEEP) -> None:
 def snapshot_dir() -> str:
     folder = os.path.join(app._data_folder(), SNAPSHOT_DIR_NAME)
     os.makedirs(folder, exist_ok=True)
+    # 每次取目录时顺手清一下（多开/重开也不会无限往回攒）
+    _prune_snapshots(folder)
     return folder
 
 

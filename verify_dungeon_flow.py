@@ -1280,6 +1280,27 @@ finally:
     import shutil as _shutil
     _shutil.rmtree(_prune_dir, ignore_errors=True)
 
+# ---- 调试日志无限变大 → 自动只留尾巴 ----
+_log_path = _tempfile.mktemp(suffix="_cap.log")
+try:
+    with open(_log_path, "wb") as fh:
+        fh.write((b"x" * 100 + b"\n") * 30000)   # ~3MB
+    _before = _os.path.getsize(_log_path)
+    df.app.append_debug_log(_log_path, ["tail-line"])
+    _after = _os.path.getsize(_log_path)
+    with open(_log_path, encoding="utf-8", errors="ignore") as fh:
+        _tail = fh.read()[-200:]
+    check("调试日志超过上限会自动截断（不会无限变大）",
+          _before > df.app.MAX_DEBUG_LOG_BYTES
+          and _after <= df.app.MAX_DEBUG_LOG_BYTES
+          and "tail-line" in _tail,
+          f"{_before}->{_after}")
+finally:
+    try:
+        _os.remove(_log_path)
+    except OSError:
+        pass
+
 # ---- OCR 线程复用：任务不变就不再起停 ----
 g_reuse = FakeGame()
 r_reuse = df.DungeonRunner(g_reuse, build_profile(), log=lambda _s: None)
