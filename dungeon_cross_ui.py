@@ -85,6 +85,10 @@ class CrossThread(QThread):
             if self.mode in ("go", "back"):
                 ok = runner.test_path(self.mode)
                 self.finished_ok.emit(1 if ok else 0, 0 if ok else 1)
+            elif self.mode in ("points_go", "points_back"):
+                ok = runner.test_path_points(
+                    "back" if self.mode.endswith("back") else "go")
+                self.finished_ok.emit(1 if ok else 0, 0 if ok else 1)
             elif self.mode == "fatigue":
                 cur, mx, msg = runner.fatigue_check()
                 if cur is None:
@@ -228,8 +232,14 @@ class CrossTab(QWidget):
         btn_down.clicked.connect(lambda _c=False, k=key: self._move_step(k, 1))
         btn_del = QPushButton("删除")
         btn_del.clicked.connect(lambda _c=False, k=key: self._del_step(k))
+        btn_test = QPushButton("▶ 试运行标定点")
+        btn_test.setObjectName("primary")
+        btn_test.setToolTip(
+            "按顺序用真实鼠标点这段路径里的「点击」点（每点之间会停一下），"
+            "注意看角色是不是走到了正确位置。")
+        btn_test.clicked.connect(lambda _c=False, k=key: self._test_points(k))
         for b in (btn_click, btn_key, btn_enter, btn_exit,
-                  btn_up, btn_down, btn_del):
+                  btn_up, btn_down, btn_del, btn_test):
             row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
@@ -1290,6 +1300,37 @@ class CrossTab(QWidget):
         self.thread.finished.connect(self._on_thread_finished)
         self._set_running(True, "读疲劳中…")
         self._log("读一次疲劳：点住图标 → 等提示框 → OCR（最多 3 秒 × 2 次）")
+        self.thread.start()
+
+    def _test_points(self, key: str) -> None:
+        """试运行这段路径里的标定点：逐个点击，方便看每个点对不对。"""
+        if self.thread is not None and self.thread.isRunning():
+            self._log("已经在运行了（先点「停止」）")
+            return
+        hwnd = self._hwnd()
+        if not hwnd:
+            QMessageBox.warning(self, "没有窗口", "请先到「单开挂机」页绑定游戏窗口。")
+            return
+        steps = [s for s in self._steps(key) if isinstance(s, dict)]
+        clicks = [s for s in steps
+                  if str(s.get("type")) == "click" and s.get("pt")]
+        if not clicks:
+            QMessageBox.information(
+                self, "没有标定点",
+                "这段路径里还没有「点击」点，先用「＋ 加点击」标几个。")
+            return
+        self._save_from_ui()
+        import json as _json
+        profile = _json.loads(_json.dumps(self.profile))
+        mode = "points_back" if key == "back_steps" else "points_go"
+        self.thread = CrossThread(hwnd, profile, 0, dry=False,
+                                  mode=mode, parent=self)
+        self.thread.line.connect(self._log)
+        self.thread.finished_ok.connect(self._on_finished)
+        self.thread.finished.connect(self._on_thread_finished)
+        self._set_running(True, "试运行标定点中…")
+        self._log(f"试运行标定点：按顺序点 {len(clicks)} 个点（真实鼠标），"
+                  "注意看角色有没有走到正确位置")
         self.thread.start()
 
     def _test_path(self, which: str) -> None:

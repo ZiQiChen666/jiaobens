@@ -1430,6 +1430,31 @@ check("鼠标宏录制坐标按整窗归一化（中心 → 0.5/0.5）",
       and abs(_pt_macro[0] - 0.5) < 0.01 and abs(_pt_macro[1] - 0.5) < 0.01,
       str(_pt_macro))
 
+# ---- 试运行标定点：按界面顺序逐个点（真实鼠标）----
+_p_prof = build_profile()
+_pts = df.profile_test_points(_p_prof)
+_labels = [x["label"] for x in _pts]
+check("试运行标定点：只收集已标定的点、顺序正确",
+      _labels == ["① 副本入口", "①「进入游戏」按钮", "② BOSS 点",
+                  "③「退出副本」按钮", "③「确认」按钮", "④ 疲劳图标"],
+      str(_labels))
+check("试运行标定点：地图点是开图点，按钮/图标不开图",
+      _pts[0]["open_map"] is True and _pts[2]["open_map"] is True
+      and _pts[1]["open_map"] is False, str(_pts[:3]))
+
+_g_tp = FakeGame()
+_r_tp = df.DungeonRunner(_g_tp, _p_prof, log=lambda _s: None)
+_ok_tp = _r_tp.test_points(_pts, "自检点位")
+_tp_clicks = [a[1] for a in _g_tp.actions if a[0] == "click"]
+_tp_maps = [a[1] for a in _g_tp.actions if a[0] == "tap" and a[1] == "m"]
+check("试运行标定点：每个点都点了 + 开图点都按了 M",
+      _ok_tp is True and len(_tp_clicks) == len(_pts)
+      and len(_tp_maps) == sum(1 for x in _pts if x["open_map"]),
+      f"click={len(_tp_clicks)}/{len(_pts)} map={len(_tp_maps)}")
+check("试运行标定点：没有点时不崩、返回 False",
+      df.DungeonRunner(FakeGame(), _p_prof,
+                       log=lambda _s: None).test_points([], "空") is False)
+
 # ---- 多开不互相卡节奏：OCR 抢不到锁就跳过，不挡攻击 ----
 check("能识别「多开的兄弟窗口」标题",
       df.is_game_title("CreatureCurios - 冰牙鲨鱼") is True

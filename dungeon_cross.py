@@ -594,6 +594,39 @@ class CrossRunner(df.DungeonRunner):
         self.log("试跑回程完成（回到图2 打怪点）")
         return True
 
+    # ---- 试运行标定点 ----
+    def path_test_points(self, kind: str = "go") -> list:
+        """把去程/回程路径里的「点击」点整理成可试运行的列表。"""
+        key = "back_steps" if str(kind) == "back" else "go_steps"
+        steps = [s for s in (self.cross().get(key) or [])
+                 if isinstance(s, dict)]
+        out = []
+        for i, st in enumerate(steps, 1):
+            if str(st.get("type")) != "click" or not st.get("pt"):
+                continue
+            pt = st.get("pt")
+            try:
+                wait = max(0.0, float(st.get("wait", 8.0) or 0.0))
+            except (TypeError, ValueError):
+                wait = 8.0
+            out.append({
+                "label": f"第 {i} 步点击",
+                "pt": pt,
+                "open_map": bool(st.get("open_map", True)),
+                "wait": wait,
+            })
+        return out
+
+    def test_path_points(self, kind: str = "go") -> bool:
+        """试运行路径里的标定点：逐个点击，方便看每个点对不对。"""
+        kind = "back" if str(kind) == "back" else "go"
+        desc = "回程路径标定点" if kind == "back" else "去程路径标定点"
+        pts = self.path_test_points(kind)
+        if not pts:
+            self.log(f"{desc}：没有「点击」点（只有按键/进本/退本），没法试运行")
+            return False
+        return self.test_points(pts, desc)
+
     # ---- 一轮 ----
     def run_round(self, seconds: Optional[float] = None) -> bool:  # noqa: D401
         self.log("=== 开始一轮：图2挂机 → 图1打BOSS → 回图2 ===")

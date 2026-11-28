@@ -438,6 +438,47 @@ def _normalize_profile(p: dict) -> dict:
     return p
 
 
+def profile_test_points(p: dict) -> list[dict]:
+    """把标定里能点的位置整理成「试运行标定点」列表（按界面顺序）。
+
+    每项：{label, pt, open_map, wait}。只收已经标过的点。
+    """
+    p = p or {}
+    enter = p.get("enter") or {}
+    exit_cfg = p.get("exit") or {}
+    farm = p.get("farm") or {}
+    fatigue = p.get("fatigue") or {}
+    mount = p.get("mount") or {}
+    warehouse = p.get("warehouse") or {}
+    try:
+        farm_travel = max(2.0, float(farm.get("travel_wait", 25.0) or 25.0))
+    except (TypeError, ValueError):
+        farm_travel = 25.0
+    try:
+        enter_travel = max(2.0, float(enter.get("travel_wait", 40.0) or 40.0))
+    except (TypeError, ValueError):
+        enter_travel = 40.0
+    items = [
+        ("① 打怪点", farm.get("farm_pt"), True, farm_travel),
+        ("① 副本入口", enter.get("dungeon_pt"), True, enter_travel),
+        ("①「进入游戏」按钮", enter.get("confirm_pt"), False, 2.0),
+        ("② BOSS 点", farm.get("boss_pt"), True, farm_travel),
+        ("③「退出副本」按钮", exit_cfg.get("exit_pt"), False, 2.0),
+        ("③「确认」按钮", exit_cfg.get("confirm_pt"), False, 2.0),
+        ("④ 疲劳图标", fatigue.get("pt"), False, 2.0),
+        ("⑤「骑乘」按钮", mount.get("mount_pt"), False, 2.0),
+        ("⑥ 仓库图标", warehouse.get("icon_pt"), False, 2.0),
+        ("⑥「一键放入」按钮", warehouse.get("deposit_pt"), False, 2.0),
+    ]
+    out = []
+    for label, pt, open_map, wait in items:
+        if not pt:
+            continue
+        out.append({"label": label, "pt": pt,
+                    "open_map": bool(open_map), "wait": float(wait)})
+    return out
+
+
 def save_profile(profile: dict, path: Optional[str] = None) -> str:
     path = path or profile_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -3288,6 +3329,60 @@ class DungeonRunner:
         except Exception:
             pass
         return False
+
+    def test_points(self, points, desc: str = "标定点") -> bool:
+        """按顺序点一遍标定点（真实鼠标），让用户看每个点是否合理。
+
+        points 里每项：{label, pt, open_map, wait}。
+        会在每点之间等 wait 秒，方便观察角色有没有走到正确位置。
+        """
+        pts = [x for x in (points or [])
+               if isinstance(x, dict) and x.get("pt")]
+        if not pts:
+            self.log(f"=== [试运行] {desc}：没有可测的标定点 ===")
+            return False
+        total = len(pts)
+        self.log(f"=== [试运行] {desc}：共 {total} 个标定点，"
+                 "用真实鼠标逐个点，注意看角色走位 ===")
+        self.release_focus()
+        self.restore_user_foreground()
+        bad = 0
+        for i, item in enumerate(pts, 1):
+            if self._stopping():
+                self.log("[试运行] 已停止")
+                return False
+            label = str(item.get("label") or f"标定点{i}")
+            try:
+                nx, ny = float(item["pt"][0]), float(item["pt"][1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                self.log(f"[试运行] {i}/{total} {label}：点位格式不对，跳过")
+                bad += 1
+                continue
+            try:
+                wait = max(0.0, float(item.get("wait", 6.0) or 0.0))
+            except (TypeError, ValueError):
+                wait = 6.0
+            open_map = bool(item.get("open_map", False))
+            self.log(f"[试运行] {i}/{total} {label} → "
+                     f"({nx:.3f}, {ny:.3f})"
+                     + ("（先开地图）" if open_map else ""))
+            if open_map:
+                self.open_map()
+            ok = self.game.click_norm((nx, ny))
+            self.release_focus()
+            if open_map:
+                self.after_map_click()
+            if not ok:
+                bad += 1
+                self.log(f"[试运行] {i}/{total} {label}：点击失败"
+                         "（游戏窗口可能没到前台）")
+                continue
+            if wait > 0:
+                self.log(f"[试运行] {i}/{total} {label}：已点击，"
+                         f"等 {wait:.0f}s 看角色去哪")
+                self.game.sleep(wait)
+        self.log(f"=== [试运行] {desc} 结束：成功 {total - bad}/{total} ===")
+        return bad == 0
 
     def run(self, rounds: Optional[int] = None,
             seconds: Optional[float] = None) -> int:

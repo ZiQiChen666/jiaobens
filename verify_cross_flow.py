@@ -451,6 +451,27 @@ check("没标 BOSS 点 → 本轮失败", ok2 is False)
 check("失败日志说清楚了", any("BOSS" in l for l in logs2[-6:]),
       str(logs2[-6:]))
 
+# ---- 4) 试运行路径标定点（逐个点击）-----------------------------
+g_pt = FakeGame()
+logs_pt = []
+r_pt = dc.CrossRunner(g_pt, build_profile(), log=logs_pt.append)
+pts_go = r_pt.path_test_points("go")
+check("跨图试运行标定点：去程只收「点击」点",
+      len(pts_go) == 1 and pts_go[0]["pt"] == list(PT_GO)
+      and pts_go[0]["open_map"] is True, str(pts_go))
+ok_pt = r_pt.test_path_points("go")
+clicks_pt = [a for a in g_pt.actions if a[0] == "click"]
+check("跨图试运行标定点：点到了 + 开了地图",
+      ok_pt is True
+      and any(c[1] == tuple(round(float(v), 3) for v in PT_GO)
+              for c in clicks_pt)
+      and ("tap", "m") in g_pt.actions,
+      str(g_pt.actions))
+pts_back = r_pt.path_test_points("back")
+check("跨图试运行标定点：回程只收「点击」点",
+      len(pts_back) == 1 and pts_back[0]["pt"] == list(PT_BACK),
+      str(pts_back))
+
 print()
 if fails:
     print("FAIL:", fails)

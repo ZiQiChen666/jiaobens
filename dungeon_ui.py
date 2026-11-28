@@ -359,13 +359,15 @@ class DungeonThread(QThread):
     finished_ok = Signal(int, int)
 
     def __init__(self, hwnd: int, profile: dict, rounds: Optional[int],
-                 dry: bool = False, prefix: str = "", parent=None):
+                 dry: bool = False, prefix: str = "", parent=None,
+                 mode: str = "run"):
         super().__init__(parent)
         self.hwnd = int(hwnd)
         self.profile = profile
         self.rounds = rounds
         self.dry = bool(dry)
         self.prefix = prefix
+        self.mode = str(mode or "run")   # run / points
         self._stop = threading.Event()
 
     def stop(self) -> None:
@@ -382,6 +384,11 @@ class DungeonThread(QThread):
                 game, self.profile, log=self.line.emit,
                 stop_event=self._stop, verbose=True,
             )
+            if self.mode == "points":
+                pts = df.profile_test_points(self.profile)
+                ok = runner.test_points(pts, "所有标定点")
+                self.finished_ok.emit(1 if ok else 0, 0 if ok else 1)
+                return
             runner.run(self.rounds)
             self.finished_ok.emit(runner.stats["ok"], runner.stats["fail"])
         except Exception as exc:  # pragma: no cover
@@ -701,6 +708,14 @@ class DungeonTab(QWidget):
         row.addWidget(self.edit_rest_text)
         row.addWidget(_hint("读到「未骑乘文字」才点「骑乘」；读到「已骑乘文字」就不点"), 1)
         g.addLayout(row, row0 + 8, 0, 1, 3)
+
+        btn_testpoints = QPushButton("▶ 试运行标定点（逐个点一遍）")
+        btn_testpoints.setObjectName("primary")
+        btn_testpoints.setToolTip(
+            "按顺序用真实鼠标点一遍上面已设置的点位（每点之间停一下），"
+            "注意看角色有没有走到正确位置。")
+        btn_testpoints.clicked.connect(self._test_points)
+        g.addWidget(btn_testpoints, row0 + 9, 0, 1, 3)
         return box
 
     def _build_farm(self) -> QWidget:
@@ -1970,10 +1985,10 @@ class DungeonTab(QWidget):
         self._launch(0, hwnd, rounds if not dry else 1, dry=dry)
 
     def _launch(self, slot: int, hwnd: int, rounds: Optional[int],
-                dry: bool = False) -> None:
+                dry: bool = False, mode: str = "run") -> None:
         profile = json.loads(json.dumps(self.profile))
         thread = DungeonThread(
-            hwnd, profile, rounds, dry=dry,
+            hwnd, profile, rounds, dry=dry, mode=mode,
             prefix=f"[窗口{slot + 1}] ", parent=self,
         )
         thread.line.connect(self._log)
@@ -1984,8 +1999,11 @@ class DungeonTab(QWidget):
         self.threads[slot] = thread
         self.multi_buttons[slot].setText("停止")
         self.multi_state[slot].setText("运行中…")
-        self._log(f"窗口{slot + 1} 开始（按疲劳自动挂机/打BOSS）"
-                  + ("（试跑，不发按键）" if dry else ""))
+        if mode == "points":
+            self._log("试运行标定点：按顺序点一遍上面设置的点位（真实鼠标）")
+        else:
+            self._log(f"窗口{slot + 1} 开始（按疲劳自动挂机/打BOSS）"
+                      + ("（试跑，不发按键）" if dry else ""))
         if (not self._multi_warned and len(self.threads) >= 2
                 and self.chk_click_real.isChecked()):
             self._multi_warned = True
@@ -2020,6 +2038,36 @@ class DungeonTab(QWidget):
         for slot, thread in list(self.threads.items()):
             thread.stop()
             self.multi_state[slot].setText("正在停止…")
+
+    def _test_points(self) -> None:
+        """试运行标定点：逐个点一遍，方便看每个点对不对。"""
+        if self._nav_recorder is not None or self._nav_pending:
+            self._log("正在录引路宏，先点「停止并保存」再试")
+            return
+        thread = self.threads.get(0)
+        if thread is not None:
+            if thread.isRunning():
+                self._log("已经在运行了（先点「停止」）")
+                return
+            self.threads.pop(0, None)
+        hwnd = self._hwnd()
+        if not hwnd:
+            QMessageBox.warning(self, "没有窗口", "请先绑定游戏窗口。")
+            return
+        self._save_from_ui()
+        pts = df.profile_test_points(self.profile)
+        if not pts:
+            QMessageBox.information(
+                self, "没有标定点",
+                "还没设置任何点位，先在上面「点位」里标几个。")
+            return
+        self.btn_start.setEnabled(False)
+        self.btn_dry.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.lbl_state.setText("试运行标定点中…")
+        self._log(f"=== 试运行标定点：共 {len(pts)} 个"
+                  "（真实鼠标逐个点，注意看角色走位）===")
+        self._launch(0, hwnd, 1, dry=False, mode="points")
 
     def _stop_single(self) -> None:
         thread = self.threads.get(0)
