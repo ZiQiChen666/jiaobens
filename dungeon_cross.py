@@ -419,7 +419,7 @@ class CrossRunner(df.DungeonRunner):
             self._last_map_frame = after
         if before is not None and after is not None:
             diff = self.frame_diff(before, after)
-            flag = "" if opened else "（画面变化不大，地图可能没开）"
+            flag = "" if opened else "（画面差异小；本游戏地图可能截不到，不代表没开）"
             self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def close_map(self, force: bool = False, reference=None) -> None:

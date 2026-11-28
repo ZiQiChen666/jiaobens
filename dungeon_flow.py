@@ -973,6 +973,19 @@ class WinGame:
         mode = str(self.profile.get("click_mode", "real") or "real").lower()
         return mode != "background"
 
+    def _point_belongs_to_self(self, x: int, y: int) -> bool:
+        """屏幕点 (x,y) 最上层是不是本游戏窗口（多开窗口重叠时很关键）。"""
+        try:
+            if not win32gui.IsWindow(int(self.hwnd)):
+                return True   # 假窗口/自检：没法查，按“属于自己”处理
+            under = int(win32gui.WindowFromPoint((int(x), int(y))) or 0)
+            if not under:
+                return False
+            root = int(win32gui.GetAncestor(under, win32con.GA_ROOT))
+            return root == int(self.hwnd)
+        except Exception:
+            return True   # 查不到时不阻止点击
+
     def ensure_foreground(self) -> bool:
         """把游戏窗口切到前台（不看输入模式）。
 
@@ -1081,6 +1094,16 @@ class WinGame:
                 if not ok_fg:
                     self.last_error = "游戏窗口不在前台，已跳过这次点击"
                     return False
+                # 多开窗口经常互相重叠：如果目标点上压着的是别的游戏窗口，
+                # 这一下就不能点（会把别的窗口的角色点走）。
+                if not self._point_belongs_to_self(x, y):
+                    self._activate_foreground()
+                    self.sleep(0.12)
+                    if not self._point_belongs_to_self(x, y):
+                        self.last_error = "点击目标被其它窗口挡住"
+                        self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
+                                 "（多开窗口重叠）→ 跳过这次点击，避免点错窗口")
+                        return False
                 try:
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
@@ -1837,7 +1860,7 @@ class DungeonRunner:
             self._last_map_frame = after   # 记住“地图开着”的样子
         if before is not None and after is not None:
             diff = self.frame_diff(before, after)
-            flag = "" if opened else "（画面变化不大，地图可能没开）"
+            flag = "" if opened else "（画面差异小；本游戏地图可能截不到，不代表没开）"
             self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def recover_ui(self, reason: str = "") -> None:
