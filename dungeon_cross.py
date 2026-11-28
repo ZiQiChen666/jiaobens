@@ -37,6 +37,8 @@ def default_profile() -> dict:
     p["allow_grab"] = True             # 用鼠标宏 → 必须允许借鼠标/前台
     p["input_mode"] = "hybrid"
     p["loop"]["boss_count"] = 1
+    p["loop"]["until_fatigue_high"] = True   # 打BOSS直到疲劳>上限才回图2
+    p["loop"]["max_boss_reps"] = 20          # 防止读不到疲劳/一直不涨时无限循环
     p["retry"] = {"rounds": 0, "gap": 5.0, "max_fail": 3}
     p["cross"] = {
         # 图2 上的打怪点（可以多个，界面上用下拉框切换）
@@ -597,13 +599,48 @@ class CrossRunner(df.DungeonRunner):
             if not self.enter_dungeon():
                 return self._failed("进入副本失败")
         self.log("=== 进本后：去打 BOSS ===")
-        if not self._fight_clones(kills):
-            return self._failed("图1 打BOSS失败")
-        self.loot_before_exit()
-        if bool(crop.get("auto_exit", True)) and not has_exit:
-            self.log("=== 打完：自动退出副本 ===")
-            if not self.exit_dungeon():
-                return self._failed("退出副本失败")
+        # 打 BOSS 直到疲劳 > 上限才回挂机点；否则打完一只就回会
+        # “没到上限就去打小怪”。（可用 until_fatigue_high 关掉，恢复旧行为）
+        until_high = bool(loop.get("until_fatigue_high", True))
+        try:
+            max_reps = max(1, int(loop.get("max_boss_reps", 20) or 20))
+        except (TypeError, ValueError):
+            max_reps = 20
+        enter_cfg = self.p.get("enter") or {}
+        can_enter = bool(enter_cfg.get("dungeon_pt")
+                         and enter_cfg.get("confirm_pt"))
+        can_exit_in_loop = (bool(crop.get("auto_exit", True))
+                            and not has_exit)
+        can_reenter = (can_enter and can_exit_in_loop
+                       and (bool(crop.get("auto_enter", True))
+                            or has_enter))
+        _low, high = self.fatigue_limits()
+        reps = 0
+        while not self._stopping():
+            reps += 1
+            if not self._fight_clones(kills):
+                return self._failed("图1 打BOSS失败")
+            self.loot_before_exit()
+            if bool(crop.get("auto_exit", True)) and not has_exit:
+                self.log("=== 打完：自动退出副本 ===")
+                if not self.exit_dungeon():
+                    return self._failed("退出副本失败")
+            if not (until_high and can_reenter and reps < max_reps):
+                break
+            current = self.fatigue_value()
+            if current is None:
+                self.log("疲劳读不到 → 先回打怪点（避免一直重复打BOSS）")
+                break
+            if current > high:
+                self.log(f"疲劳 {current} > 上限 {high} → 回图2 打怪点")
+                break
+            self.log(f"疲劳 {current} 还没到上限 {high} → 继续打BOSS"
+                     f"（第 {reps + 1}/{max_reps} 次）")
+            self.gap("继续打BOSS前缓冲")
+            if not self.enter_dungeon():
+                return self._failed("继续打BOSS：重新进入副本失败")
+        if until_high and can_reenter and reps >= max_reps:
+            self.log(f"已连打 {reps} 次还没到疲劳上限 → 先回打怪点")
         self.log("=== 图1 → 图2：走「回程路径」===")
         self.ensure_mount()
         if not self.run_back_path():

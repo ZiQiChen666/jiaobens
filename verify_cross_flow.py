@@ -233,6 +233,8 @@ def _profile_with_dungeon():
                        "load_wait": 1.0})
     p["exit"].update({"exit_pt": [0.94, 0.05], "confirm_pt": [0.55, 0.68],
                       "settle": 1.0})
+    # 这一组用例只验证「进本/退本调用」，不要触发“连打到上限”循环
+    p["loop"]["until_fatigue_high"] = False
     p["cross"]["go_steps"] = [{"type": "click", "pt": list(PT_GO),
                               "wait": 1.0, "open_map": True}]
     p["cross"]["back_steps"] = [{"type": "click", "pt": list(PT_BACK),
@@ -474,6 +476,79 @@ pts_back = r_pt.path_test_points("back")
 check("跨图试运行标定点：回程只收「点击」点",
       len(pts_back) == 1 and pts_back[0]["pt"] == list(PT_BACK),
       str(pts_back))
+
+# ---- 4b) 打BOSS直到疲劳 > 上限（没到上限不回去打小怪）----------
+def _boss_runner(until_high=True, fatigue_seq=None, reps=5):
+    g = FakeGame()
+    p = build_profile()
+    p["cross"]["auto_enter"] = True
+    p["cross"]["auto_exit"] = True
+    p["enter"]["dungeon_pt"] = [0.10, 0.10]
+    p["enter"]["confirm_pt"] = [0.20, 0.20]
+    p["loop"]["until_fatigue_high"] = until_high
+    p["loop"]["max_boss_reps"] = reps
+    logs = []
+    r = dc.CrossRunner(g, p, log=logs.append)
+    calls = {"enter": 0, "exit": 0, "fight": 0}
+
+    def _enter():
+        calls["enter"] += 1
+        return True
+
+    def _exit():
+        calls["exit"] += 1
+        return True
+
+    def _fight(k, at_boss=False):
+        calls["fight"] += 1
+        return True
+
+    r._fight_clones = _fight
+    r.enter_dungeon = _enter
+    r.exit_dungeon = _exit
+    r.loot_before_exit = lambda: None
+    r.run_forward_path = lambda: True
+    r.run_back_path = lambda: True
+    r.ensure_mount = lambda: None
+    r._goto = lambda *a, **k: True
+    r.gap = lambda *a, **k: None
+    r.release_focus = lambda: None
+    r.restore_user_foreground = lambda: None
+    it = iter(fatigue_seq or [])
+    r.fatigue_value = lambda: next(it, None)
+    return r, calls, logs
+
+# 疲劳 0（未到上限）→ 再进本；疲劳 700（>上限）→ 回程
+r_uh, calls_uh, logs_uh = _boss_runner(until_high=True, fatigue_seq=[0, 700])
+ok_uh = r_uh.trip_to_boss()
+check("打BOSS直到上限：没到上限会再进本继续打",
+      ok_uh is True and calls_uh["fight"] == 2
+      and calls_uh["enter"] == 2 and calls_uh["exit"] == 2,
+      str(calls_uh))
+check("到上限才回图2（日志写清楚）",
+      any("> 上限" in l for l in logs_uh), str(logs_uh[-6:]))
+
+# 关掉该开关 → 旧行为：打完一只就回
+r_off, calls_off, _ = _boss_runner(until_high=False, fatigue_seq=[0])
+ok_off = r_off.trip_to_boss()
+check("关掉「直到上限」：打完一只就回（不再进本）",
+      ok_off is True and calls_off["fight"] == 1
+      and calls_off["enter"] == 1 and calls_off["exit"] == 1,
+      str(calls_off))
+
+# 疲劳读不到 → 不要无限重复，回到挂机点
+r_na, calls_na, logs_na = _boss_runner(until_high=True, fatigue_seq=[None])
+ok_na = r_na.trip_to_boss()
+check("疲劳读不到：不无限打BOSS，回挂机点",
+      ok_na is True and calls_na["fight"] == 1,
+      str(calls_na))
+
+# 一直不到上限 → 按 max_boss_reps 上限停下来
+r_cap, calls_cap, _ = _boss_runner(until_high=True, reps=3,
+                                   fatigue_seq=[0, 0, 0, 0, 0])
+ok_cap = r_cap.trip_to_boss()
+check("一直不到上限：按上限次数停，不会死循环",
+      ok_cap is True and calls_cap["fight"] == 3, str(calls_cap))
 
 # ---- 5) 映射方案：保存 / 切换（以标定为准）---------------------
 p_map = build_profile()

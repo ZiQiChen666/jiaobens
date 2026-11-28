@@ -473,6 +473,16 @@ class CrossTab(QWidget):
         row_clone.addWidget(self.spin_boss_count)
         row_clone.addStretch(1)
         g.addLayout(row_clone, 4, 0, 1, 4)
+
+        self.chk_until_high = QCheckBox(
+            "打BOSS直到疲劳 > 上限才回挂机点")
+        self.chk_until_high.setChecked(True)
+        self.chk_until_high.setToolTip(
+            "勾选（推荐）：疲劳 < 下限去图1后，会连续进本打BOSS，\n"
+            "直到疲劳 > 上限才走回程回图2；不会“没到上限就去打小怪”。\n"
+            "不勾：打完一只BOSS就回图2挂机（旧行为）。")
+        self.chk_until_high.toggled.connect(self._save_from_ui)
+        g.addWidget(self.chk_until_high, 5, 0, 1, 4)
         return box
 
     def _build_params(self) -> QWidget:
@@ -754,6 +764,8 @@ class CrossTab(QWidget):
             count = int(loop.get("boss_count", 1) or 1)
             self.chk_clone.setChecked(count > 1)
             self.spin_boss_count.setValue(max(2, min(9, count)))
+            self.chk_until_high.setChecked(
+                bool(loop.get("until_fatigue_high", True)))
 
             # 参数
             f_low = fatigue.get("low")
@@ -1678,6 +1690,7 @@ class CrossTab(QWidget):
         loop["boss_seconds"] = float(self.spin_boss_seconds.value())
         loop["boss_count"] = (int(self.spin_boss_count.value())
                               if self.chk_clone.isChecked() else 1)
+        loop["until_fatigue_high"] = bool(self.chk_until_high.isChecked())
         loop["fatigue_every"] = float(self.spin_fatigue_every.value())
         fatigue["low"] = int(self.spin_low.value())
         fatigue["high"] = int(self.spin_high.value())
