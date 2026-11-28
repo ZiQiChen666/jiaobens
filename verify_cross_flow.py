@@ -475,6 +475,40 @@ check("跨图试运行标定点：回程只收「点击」点",
       len(pts_back) == 1 and pts_back[0]["pt"] == list(PT_BACK),
       str(pts_back))
 
+# ---- 5) 映射方案：保存 / 切换（以标定为准）---------------------
+p_map = build_profile()
+p_map["cross"]["farm_points"][0]["name"] = "小怪A"
+p_map["farm"]["boss_pt"] = list(PT_BOSS)
+p_map["cross"]["mappings"] = [
+    {"name": "小怪A → boss1", "data": dc.mapping_snapshot(p_map)},
+]
+p_map["cross"]["mapping_index"] = 0
+p_map = dc.normalize(p_map)
+check("映射被 normalize 保留",
+      len(p_map["cross"]["mappings"]) == 1
+      and p_map["cross"]["mappings"][0]["name"] == "小怪A → boss1",
+      str(p_map["cross"].get("mappings")))
+_snap = p_map["cross"]["mappings"][0]["data"]
+check("映射快照里有小怪/BOSS/路径",
+      bool(_snap.get("cross", {}).get("farm_points"))
+      and bool(_snap.get("farm", {}).get("boss_pt"))
+      and len(_snap.get("cross", {}).get("go_steps") or []) == 2,
+      str(list(_snap.keys())))
+# 换一份空白配置，套用映射 → 应该恢复成小怪A/BOSS/路径
+p_apply = dc.normalize(dc.default_profile())
+dc.apply_mapping(p_apply, _snap)
+p_apply = dc.normalize(p_apply)
+check("切换映射能恢复小怪点和 BOSS 点",
+      p_apply["cross"]["farm_points"][0]["pt"] == list(PT_FARM)
+      and p_apply["cross"]["farm_points"][0]["name"] == "小怪A"
+      and p_apply["farm"]["boss_pt"] == list(PT_BOSS),
+      str((p_apply["cross"]["farm_points"][0],
+           p_apply["farm"].get("boss_pt"))))
+check("切换映射能恢复去/回程路径",
+      len(p_apply["cross"]["go_steps"]) == 2
+      and len(p_apply["cross"]["back_steps"]) == 1,
+      str(p_apply["cross"].get("go_steps")))
+
 print()
 if fails:
     print("FAIL:", fails)

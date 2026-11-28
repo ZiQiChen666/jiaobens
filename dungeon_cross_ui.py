@@ -383,7 +383,39 @@ class CrossTab(QWidget):
 
     def _build_boss(self) -> QWidget:
         box = QGroupBox("④ 图1 的 BOSS（点位 / 身形 / 血量）")
-        g = QGridLayout(box)
+        outer = QVBoxLayout(box)
+
+        # 映射方案：每个映射 = 图2 小怪 + 图1 BOSS + 去/回程路径的一套标定
+        row_map = QHBoxLayout()
+        row_map.addWidget(QLabel("图1 BOSS（映射）"))
+        self.combo_mapping = QComboBox()
+        self.combo_mapping.setMinimumWidth(240)
+        self.combo_mapping.setToolTip(
+            "一个映射 = 图2 的当前小怪 + 图1 的 BOSS 点/身形/血量 + 去/回程路径。\n"
+            "切换下拉框会整套换成那个映射的标定。")
+        self.combo_mapping.currentIndexChanged.connect(self._on_mapping_changed)
+        row_map.addWidget(self.combo_mapping)
+        btn_save_map = QPushButton("保存当前映射")
+        btn_save_map.setObjectName("primary")
+        btn_save_map.setToolTip(
+            "把当前「图2 小怪 + 图1 BOSS + 路径」的标定存进这个映射。")
+        btn_save_map.clicked.connect(self._save_mapping)
+        btn_new_map = QPushButton("新建")
+        btn_new_map.setToolTip("新建一个映射，后续挨个标定")
+        btn_new_map.clicked.connect(self._new_mapping)
+        btn_rename_map = QPushButton("改名")
+        btn_rename_map.clicked.connect(self._rename_mapping)
+        btn_del_map = QPushButton("删除")
+        btn_del_map.clicked.connect(self._del_mapping)
+        for b in (btn_save_map, btn_new_map, btn_rename_map, btn_del_map):
+            row_map.addWidget(b)
+        row_map.addWidget(_hint(
+            "先在小怪/BOSS/路径里标好，再点「保存当前映射」；"
+            "切换下拉框整套换掉。"), 1)
+        outer.addLayout(row_map)
+
+        g = QGridLayout()
+        outer.addLayout(g)
         self.lbl_boss_pt = QLabel("未设置")
         self.lbl_boss_pt.setObjectName("muted")
         g.addWidget(QLabel("BOSS 点"), 0, 0)
@@ -776,8 +808,132 @@ class CrossTab(QWidget):
                 bool(cross.get("close_map_after_click", True)))
             self.edit_close_key.setText(str(cross.get("close_key") or "esc"))
             self.edit_map_key.setText(str(cross.get("map_key") or "m"))
+            self._refresh_mappings()
         finally:
             self._loading = False
+
+    # ------------------------------------------------------------------
+    # 映射方案（图2 小怪 → 图1 BOSS）
+    # ------------------------------------------------------------------
+    def _mappings(self) -> list:
+        return self.profile.setdefault("cross", {}).setdefault("mappings", [])
+
+    def _refresh_mappings(self) -> None:
+        combo = getattr(self, "combo_mapping", None)
+        if combo is None:
+            return
+        maps = self._mappings()
+        combo.blockSignals(True)
+        combo.clear()
+        if not maps:
+            combo.addItem("（未保存的映射，点「新建」保存）", -1)
+            combo.setCurrentIndex(0)
+        else:
+            for i, item in enumerate(maps):
+                name = str(item.get("name") or f"映射{i + 1}")
+                combo.addItem(name, i)
+            try:
+                idx = int((self.profile.get("cross") or {})
+                          .get("mapping_index", 0) or 0)
+            except (TypeError, ValueError):
+                idx = 0
+            combo.setCurrentIndex(max(0, min(idx, len(maps) - 1)))
+        combo.blockSignals(False)
+
+    def _on_mapping_changed(self, index: int) -> None:
+        if self._loading:
+            return
+        maps = self._mappings()
+        if not (0 <= index < len(maps)):
+            return
+        self._save_from_ui()
+        self.profile.setdefault("cross", {})["mapping_index"] = int(index)
+        dc.apply_mapping(self.profile, maps[index].get("data") or {})
+        dc.normalize(self.profile)
+        self._save_now()
+        self._load_ui()
+        self._log(f"已切到映射「{maps[index].get('name')}」"
+                  "（小怪/BOSS/路径整套换）")
+
+    def _save_mapping(self) -> None:
+        maps = self._mappings()
+        if not maps:
+            self._new_mapping()
+            return
+        self._save_from_ui()
+        crop = self.profile.setdefault("cross", {})
+        try:
+            idx = int(crop.get("mapping_index", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        idx = max(0, min(idx, len(maps) - 1))
+        maps[idx]["data"] = dc.mapping_snapshot(self.profile)
+        self._save_now()
+        self._refresh_mappings()
+        self._log(f"已保存映射「{maps[idx].get('name')}」"
+                  "（小怪/BOSS/路径都存进去了）")
+
+    def _new_mapping(self) -> None:
+        self._save_from_ui()
+        maps = self._mappings()
+        point = self._current_point() or {}
+        default = (f"{point.get('name') or '图2小怪'}"
+                   f" → 图1BOSS{len(maps) + 1}")
+        name, ok = QInputDialog.getText(
+            self, "新建映射",
+            "映射名字（比如：图2怪1 → 图1boss1）", text=default)
+        if not ok or not str(name).strip():
+            return
+        maps.append({"name": str(name).strip(),
+                     "data": dc.mapping_snapshot(self.profile)})
+        self.profile.setdefault("cross", {})["mapping_index"] = len(maps) - 1
+        self._save_now()
+        self._load_ui()
+        self._log(f"已新建映射「{maps[-1]['name']}」→ 接着挨个标定，"
+                  "标完点「保存当前映射」")
+
+    def _rename_mapping(self) -> None:
+        maps = self._mappings()
+        crop = self.profile.setdefault("cross", {})
+        try:
+            idx = int(crop.get("mapping_index", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        if not (0 <= idx < len(maps)):
+            QMessageBox.information(self, "没有映射", "先点「新建」加一个映射。")
+            return
+        name, ok = QInputDialog.getText(
+            self, "映射改名", "新名字", text=str(maps[idx].get("name") or ""))
+        if not ok or not str(name).strip():
+            return
+        maps[idx]["name"] = str(name).strip()
+        self._save_now()
+        self._refresh_mappings()
+        self._log(f"映射已改名：{maps[idx]['name']}")
+
+    def _del_mapping(self) -> None:
+        maps = self._mappings()
+        crop = self.profile.setdefault("cross", {})
+        try:
+            idx = int(crop.get("mapping_index", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        if not (0 <= idx < len(maps)):
+            return
+        if QMessageBox.question(
+                self, "删除映射",
+                f"确定删除映射「{maps[idx].get('name')}」？\n"
+                "（只删这个映射的保存，当前标定还在）") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        maps.pop(idx)
+        crop["mapping_index"] = max(0, min(idx, len(maps) - 1)) if maps else 0
+        if maps:
+            dc.apply_mapping(self.profile, maps[crop["mapping_index"]].get("data") or {})
+            dc.normalize(self.profile)
+        self._save_now()
+        self._load_ui()
+        self._log("已删除映射")
 
     def _refresh_dungeon_labels(self) -> None:
         p = self.profile

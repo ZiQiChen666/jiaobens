@@ -57,6 +57,9 @@ def default_profile() -> dict:
         "close_map_after_click": True, # 点完地图点位顺手把地图关掉
         "close_key": "esc",            # 关地图用的键
         "map_key": "m",                # 开图键（和副本流程一致）
+        # 映射方案：每个 = 一套「图2 小怪 + 图1 BOSS + 去/回程路径」的标定快照
+        "mappings": [],
+        "mapping_index": 0,
     }
     return p
 
@@ -90,6 +93,53 @@ def _norm_steps(steps) -> list:
         elif typ in ("enter", "exit"):
             out.append({"type": typ, "wait": wait})
     return out
+
+
+MAPPING_SECTIONS = ("farm", "enter", "exit", "mount")
+MAPPING_CROSS_KEYS = ("farm_points", "farm_index", "go_steps", "back_steps")
+MAPPING_LOOP_KEYS = ("boss_seconds", "boss_count")
+
+
+def mapping_snapshot(p: dict) -> dict:
+    """把「当前这套标定」拍个快照，存到一个映射里。
+
+    包含：图2 小怪列表/当前项、图1 BOSS 点+身形+血量、去/回程路径、
+    进本/退本点位与区域、骑乘标定、BOSS 时长/分身数。
+    """
+    p = p or {}
+    crop = p.get("cross") or {}
+    snap = {key: json.loads(json.dumps(p.get(key) or {}))
+            for key in MAPPING_SECTIONS}
+    snap["cross"] = {
+        key: json.loads(json.dumps(crop.get(key)))
+        if key in ("farm_points", "go_steps", "back_steps")
+        else crop.get(key, 0)
+        for key in MAPPING_CROSS_KEYS
+    }
+    loop = p.get("loop") or {}
+    snap["loop"] = {key: loop.get(key) for key in MAPPING_LOOP_KEYS}
+    return snap
+
+
+def apply_mapping(p: dict, snapshot: dict) -> dict:
+    """把映射快照套回当前配置（切换映射时用）。"""
+    p = p if isinstance(p, dict) else {}
+    if not isinstance(snapshot, dict):
+        return p
+    for key in MAPPING_SECTIONS:
+        if isinstance(snapshot.get(key), dict):
+            p[key] = json.loads(json.dumps(snapshot[key]))
+    crop = p.setdefault("cross", {})
+    snap_cross = snapshot.get("cross") or {}
+    for key in MAPPING_CROSS_KEYS:
+        if key in snap_cross:
+            crop[key] = json.loads(json.dumps(snap_cross[key]))
+    loop = p.setdefault("loop", {})
+    snap_loop = snapshot.get("loop") or {}
+    for key in MAPPING_LOOP_KEYS:
+        if key in snap_loop:
+            loop[key] = snap_loop[key]
+    return p
 
 
 def normalize(profile: dict) -> dict:
@@ -165,6 +215,22 @@ def normalize(profile: dict) -> dict:
     crop["close_map_after_click"] = bool(crop.get("close_map_after_click", True))
     crop["close_key"] = str(crop.get("close_key") or "esc").strip() or "esc"
     crop["map_key"] = str(crop.get("map_key") or "m").strip() or "m"
+    # 映射方案：保留每个映射的快照（名字 + data）
+    maps = []
+    for item in (crop.get("mappings") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip() or f"映射{len(maps) + 1}"
+        data = item.get("data")
+        maps.append({"name": name,
+                     "data": data if isinstance(data, dict) else {}})
+    crop["mappings"] = maps
+    try:
+        mi = int(crop.get("mapping_index", 0) or 0)
+    except (TypeError, ValueError):
+        mi = 0
+    crop["mapping_index"] = (max(0, min(mi, len(maps) - 1))
+                             if maps else 0)
     return df._normalize_profile(p)
 
 
