@@ -691,6 +691,94 @@ def similarity(a, b, tol: float = 18.0) -> float:
 
 
 # ---------------------------------------------------------------------------
+# 开地图确认（多开“一个号走偏”的核心修复）
+#
+# 以前只看「按 M 前后画面差异 ≥0.15」判断地图开没开。2026-11-28 实测：
+#   · 世界 → 地图的真实差异只有 0.10~0.14；
+#   · 世界本身在动（怪/角色/镜头）就有 0.05~0.11；
+# 两者几乎重叠 → 旧判定基本不成立，日志里永远是“地图可能没开”，
+# 然后照样**盲点地图点位**：地图没开时这一下就点到世界里，角色朝那个方向
+# 走 → 走偏。多开时哪个窗口恰好在后台、M 被 Unity 丢掉，哪个号就走偏。
+#
+# 现在改成“先确认，再点”：
+#   · 记住一张「地图画面样本」（整屏 12×12 灰度特征，静态 UI）；
+#   · 之后每次开图直接比对特征：地图 vs 地图 ≈0.86，地图 vs 世界 ≤0.26，
+#     区分度很大，不再受“世界在动”干扰；
+#   · 第一次还没有样本时，整屏 OCR 认「当前所在 / 说明 / 传送」这些只有地图
+#     才有的字来确认并记录样本（只做一次，之后都是特征比对）；
+#   · 按 M 前如果画面已经像地图，就不再按（再按一次会关图，点下去也会走偏）；
+#   · 连按 2 次都确认不到地图 → 这一步不点，宁可不走也不走偏；
+#   · 连续 3 次对不上样本（换地图/改分辨率）→ 自动清样本重新学。
+# ---------------------------------------------------------------------------
+
+_MAP_SIG_IO_LOCK = threading.Lock()
+_MAP_SIG_CACHE: dict = {}
+_MAP_SIG_MAX = 4          # 每个窗口最多记 4 张地图样本（不同地图各一张）
+MAP_SIG_OPEN_SIM = 0.55   # 和样本像到多少算“地图开着”
+MAP_SIG_LEARN_SIM = 0.90  # 两张样本太像就不重复存
+MAP_TEXT_KEYS = ("当前所在", "传送", "说明", "世界地图")
+
+
+def map_sig_store_path() -> str:
+    return os.path.join(app._data_folder(), "map_sig.json")
+
+
+def _read_map_sig_store() -> dict:
+    with _MAP_SIG_IO_LOCK:
+        try:
+            with open(map_sig_store_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def _write_map_sig_store(data: dict) -> None:
+    with _MAP_SIG_IO_LOCK:
+        try:
+            path = map_sig_store_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+
+def map_signature(frame, grid: int = 12) -> list:
+    """整屏 12×12 灰度特征（地图是静态 UI，世界画面一直在动）。"""
+    if not frame:
+        return []
+    try:
+        patch = crop_norm(frame, (0.0, 0.0, 1.0, 1.0))
+    except Exception:
+        return []
+    if patch is None or patch.size == 0:
+        return []
+    try:
+        return signature(patch, grid)
+    except Exception:
+        return []
+
+
+def map_sig_similarity(a, b) -> float:
+    return similarity(a, b, 18.0)
+
+
+def text_looks_like_map(text) -> bool:
+    """OCR 文字里有没有“只有地图界面才有”的词。
+
+    注意：不能只要“地图”+“说明”——游戏主界面的聊天/按钮里本来就有
+    “地图”“说明记录”“传送”这些字（实测 2026-11-28 会误判成地图）。
+    只认地图面板上才有的「当前所在 / 自动寻路」。
+    """
+    t = str(text or "")
+    if not t:
+        return False
+    return ("当前所在" in t) or ("自动寻路" in t)
+
+
+# ---------------------------------------------------------------------------
 # 游戏窗口（后台 PostMessage）
 # ---------------------------------------------------------------------------
 
@@ -1305,7 +1393,12 @@ class DungeonRunner:
         self.stats = {"ok": 0, "fail": 0, "failed_streak": 0}
         self.stopped = False
         self._last_frame = None
-        self._last_map_frame = None    # 最近一次“地图开着”的截图
+        self._last_map_frame = None    # 最近一次**确认过**的地图截图（世界帧不能放这）
+        self._map_sigs: list = []      # 地图画面样本（整屏 12×12 特征）
+        self._map_sig_miss = 0         # 连续几次确认不到地图
+        self._map_ocr_at = 0.0         # 上次整屏 OCR 的时间（防 OCR 风暴）
+        self._map_sig_key = self.map_sig_key()
+        self._load_map_sigs()
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -1890,38 +1983,279 @@ class DungeonRunner:
 
     # -- 动作 --
     # -- 动作 --
-    def open_map(self) -> None:
-        key = self._key("open_map", "m")
-        before = self.grab()
-        self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
-        # 多开时后台窗口对 M 处理很慢/画面不更新：先切前台再按 M
+    # -- 地图画面样本（判断“地图到底开了没”）--
+    def map_sig_key(self) -> str:
+        """样本按「窗口标题|客户区尺寸」分开存：换分辨率后旧样本自动不用。"""
         try:
-            self.game.ensure_foreground()
-            self.game.sleep(0.15)
+            cw, ch = getattr(self.game, "client_size", (0, 0)) or (0, 0)
+            cw, ch = int(cw), int(ch)
         except Exception:
-            pass
-        self.game.tap(key)
-        # 等地图真正打开（最多 2.4s）：画面变化够大才算打开，
-        # 避免地图还没开就点，点到世界 → 角色乱走；也便于判断“地图没开”。
-        opened = False
-        last = before
-        deadline = self.game.now() + 2.4
-        while not self._stopping() and self.game.now() < deadline:
-            self.game.sleep(0.3)
+            cw, ch = 0, 0
+        title = str((self.p or {}).get("window_title") or "CreatureCurios")
+        return f"{title}|{cw}x{ch}"
+
+    def _load_map_sigs(self) -> None:
+        key = getattr(self, "_map_sig_key", "") or self.map_sig_key()
+        self._map_sig_key = key
+        if key in _MAP_SIG_CACHE:
+            self._map_sigs = [list(s) for s in _MAP_SIG_CACHE[key]]
+            return
+        raw = _read_map_sig_store().get(key) or []
+        sigs = [list(s) for s in raw
+                if isinstance(s, (list, tuple)) and len(s) >= 16]
+        self._map_sigs = sigs[-_MAP_SIG_MAX:]
+        _MAP_SIG_CACHE[key] = [list(s) for s in self._map_sigs]
+
+    def _store_map_sigs(self) -> None:
+        key = self._map_sig_key or self.map_sig_key()
+        _MAP_SIG_CACHE[key] = [list(s) for s in self._map_sigs]
+        data = _read_map_sig_store()
+        data[key] = [list(s) for s in self._map_sigs]
+        _write_map_sig_store(data)
+
+    def learn_map_sig(self, frame=None, before=None) -> bool:
+        """把当前画面记成一张地图样本（落盘，多开/下次运行直接复用）。
+
+        before = 按 M 之前的画面。如果“地图画面”和按 M 前几乎一样，
+        说明这只是普通世界画面（OCR 误判），**不记录**——否则以后会把
+        世界画面当地图，不按 M 就去点，反而更容易走偏。
+        """
+        fr = self.grab() if frame is None else frame
+        sig = map_signature(fr)
+        if not sig:
+            return False
+        if before is not None:
+            sig_before = map_signature(before)
+            if (sig_before
+                    and map_sig_similarity(sig_before, sig) >= MAP_SIG_OPEN_SIM):
+                self.log("OCR 认到地图，但画面和按 M 前几乎一样 → 不当作地图，"
+                         "也不记录样本")
+                return False
+        for old in self._map_sigs:
+            if map_sig_similarity(old, sig) >= MAP_SIG_LEARN_SIM:
+                return True
+        self._map_sigs.append(sig)
+        self._map_sigs = self._map_sigs[-_MAP_SIG_MAX:]
+        self._store_map_sigs()
+        self.log(f"已记录地图画面样本（共 {len(self._map_sigs)} 张），"
+                 "以后开图直接比对，不再整屏 OCR")
+        return True
+
+    def drop_map_sigs(self) -> None:
+        self._map_sigs = []
+        self._store_map_sigs()
+
+    def looks_like_map(self, frame=None) -> bool:
+        """画面像不像地图（和记住的地图样本比）。没有样本时恒 False。"""
+        if not self._map_sigs:
+            return False
+        fr = self.grab() if frame is None else frame
+        sig = map_signature(fr)
+        if not sig:
+            return False
+        try:
+            best = max(map_sig_similarity(old, sig) for old in self._map_sigs)
+        except Exception:
+            return False
+        return best >= MAP_SIG_OPEN_SIM
+
+    def _ocr_full_text(self, frame=None) -> str:
+        """整屏 OCR（只在学习地图样本时用，平时不用）。"""
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        try:
+            if not _OCR_LOCK.acquire(timeout=4.0):
+                return ""
+            try:
+                return app.ocr_text_from_bgra(data, w, h, (0, 0, w, h)) or ""
+            finally:
+                _OCR_LOCK.release()
+        except Exception:
+            return ""
+
+    def _frame_looks_like_map_by_ocr(self, frame=None) -> bool:
+        """不是 NaN：认到“当前所在/说明/传送”才算地图。"""
+        # 自检用的假窗口没有 client_size：不做整屏 OCR（又慢又没意义）
+        if not hasattr(self.game, "client_size"):
+            return False
+        fr = self.grab() if frame is None else frame
+        if fr is None or int(fr[0]) < 400 or int(fr[1]) < 300:
+            return False
+        self._map_ocr_at = self.game.now()
+        text = self._ocr_full_text(fr)
+        if not text_looks_like_map(text):
+            return False
+        self.log("OCR 确认是地图界面（"
+                 + text.strip().replace(chr(10), " ")[:40] + "…）")
+        return True
+
+    # -- 开地图 --
+    def open_map_key(self) -> str:
+        """开地图键（跨图流程会换成自己的 cross.map_key）。"""
+        return self._key("open_map", "m")
+
+    def _foreground_desc(self) -> str:
+        """当前前台窗口的描述（排查“谁在抢前台”用）。"""
+        try:
+            fg = int(win32gui.GetForegroundWindow() or 0)
+            if not fg:
+                return ""
+            title = win32gui.GetWindowText(fg) or ""
+            return f"「{title[:20]}」(0x{fg:X})"
+        except Exception:
+            return ""
+
+    def _ensure_foreground_strict(self) -> bool:
+        """真的要抢到前台才算 True（QQ / 浏览器会抢前台，PostMessage 的 M 会被吃）。
+
+        只在本窗口真能拿到前台时按 M 才有意义；抢不到也要继续试，因为后台
+        PostMessage 有时也能被游戏收下。
+        """
+        hwnd = int(getattr(self.game, "hwnd", 0) or 0)
+        if not hwnd:
+            try:
+                self.game.ensure_foreground()
+            except Exception:
+                pass
+            return True
+        for _ in range(3):
+            try:
+                if int(win32gui.GetForegroundWindow() or 0) == hwnd:
+                    return True
+            except Exception:
+                return True
+            try:
+                self.game.ensure_foreground()
+            except Exception:
+                return False
+            self.game.sleep(0.25)
+        try:
+            return int(win32gui.GetForegroundWindow() or 0) == hwnd
+        except Exception:
+            return True
+
+    def open_map(self) -> bool:
+        """开地图，并**确认真的开了**。
+
+        返回 True = 确认开了（或者第一次没样本、暂时沿用旧规则）；
+        返回 False = 没确认到，调用方**不要再点地图点位**（点了会点到世界里，
+        角色就朝那个方向走 → 走偏）。
+
+        多开时整段「切前台 → 按 M → 等地图出来」拿住 _INPUT_LOCK，
+        免得另一个窗口在中间把前台抢走（Unity 后台窗口会把 M 丢掉）。
+        """
+        key = self.open_map_key()
+        strict = bool(self._map_sigs)      # 有地图样本才做“确认+拒绝盲点”
+        with _INPUT_LOCK:
             cur = self.grab()
-            if cur is None:
-                continue
+            # ① 已经开着：千万别再按（再按就关了，接着点就点到世界）
+            if strict and self.looks_like_map(cur):
+                self.log("地图已经是开着的 → 不再按开图键"
+                         "（再按一次会关掉，接着点就会走偏）")
+                self._last_map_frame = cur
+                return True
+
+            self.log(f"按「{key}」开地图"
+                     f"（窗口 {getattr(self.game, 'client_size', '?')}）")
+            before = cur
             last = cur
-            if before is not None and self.frame_diff(before, cur) >= 0.15:
-                opened = True
-                break
-        after = last
-        if after is not None:
-            self._last_map_frame = after   # 记住“地图开着”的样子
-        if before is not None and after is not None:
-            diff = self.frame_diff(before, after)
-            flag = "" if opened else "（画面差异小；本游戏地图可能截不到，不代表没开）"
-            self.log(f"开地图后画面差异 {diff:.2f}{flag}")
+            opened = None
+            if not strict:
+                # 第一次还没有样本：先看一眼是不是已经开着（再按一次就关了）
+                if (self._frame_looks_like_map_by_ocr(cur)
+                        and self.learn_map_sig(cur)):
+                    self.log("地图已经是开着的（OCR 认到）→ 不再按开图键")
+                    self._last_map_frame = cur
+                    self._map_sig_miss = 0
+                    return True
+            attempts = 3 if strict else 1
+            for attempt in range(1, attempts + 1):
+                if self._stopping():
+                    return False
+                fg_ok = self._ensure_foreground_strict()
+                if not fg_ok:
+                    self.log(f"开地图：没抢到前台（现在前台是"
+                             f"{self._foreground_desc() or '其它窗口'}）"
+                             f"，第 {attempt}/{attempts} 次——QQ/浏览器抢前台时"
+                             "开图键会被吃掉，仍按一次试试")
+                if before is None:
+                    before = self.grab()
+                self.game.tap(key)      # 抢到前台就立刻按，别拖（拖了又被抢走）
+                next_ocr = self.game.now() + 0.9
+                deadline = self.game.now() + (1.4 if strict else 1.2)
+                while not self._stopping() and self.game.now() < deadline:
+                    self.game.sleep(0.25)
+                    frame = self.grab()
+                    if frame is None:
+                        continue
+                    last = frame
+                    if self.looks_like_map(frame):
+                        opened = frame
+                        break
+                    if strict:
+                        continue
+                    # 还没样本：用整屏 OCR 认一次，认到就顺手把样本记下来
+                    if self.game.now() >= next_ocr:
+                        next_ocr = self.game.now() + 1.0
+                        if (self._frame_looks_like_map_by_ocr(frame)
+                                and self.learn_map_sig(frame, before=before)):
+                            opened = frame
+                            break
+                    # 旧规则（第一次没样本时）：画面差异够大就当开了
+                    if before is not None \
+                            and self.frame_diff(before, frame) >= 0.15:
+                        opened = frame
+                        break
+                if opened is not None:
+                    break
+                if strict:
+                    self.log(f"第 {attempt}/{attempts} 次按「{key}」后没确认到地图"
+                             " → 再试一次")
+                    self.game.sleep(0.25)
+
+            if opened is None and strict:
+                # 换地图 / 样本过期：失败前再认一次，认到就把新地图记下来
+                frame = self.grab()
+                if (frame is not None
+                        and self.game.now() - self._map_ocr_at >= 3.0
+                        and self._frame_looks_like_map_by_ocr(frame)
+                        and self.learn_map_sig(frame, before=before)):
+                    opened = frame
+
+            if opened is not None:
+                self._last_map_frame = opened
+                self._map_sig_miss = 0
+                if before is not None:
+                    self.log(f"开地图后画面差异 "
+                             f"{self.frame_diff(before, opened):.2f}"
+                             + ("（已确认是地图）" if strict else ""))
+                return True
+
+            if not strict:
+                # 还没有样本：保持旧行为（不验证、照点），但把这一帧留着
+                # 给「回收界面 / 关地图」当参考；下次 OCR 认到地图就会自动
+                # 记住样本，之后就走上面“确认才点”的严格流程。
+                self._last_map_frame = last
+                diff = (self.frame_diff(before, last)
+                        if before is not None and last is not None else 0.0)
+                self.log(f"开地图后画面差异 {diff:.2f}"
+                         "（还没有地图样本，这次不验证；认到一次地图后"
+                         "就自动开始“确认才点”）")
+                return True
+
+            # 严格模式且没确认到：绝对不能把世界画面当成“地图帧”
+            self._last_map_frame = None
+            self._map_sig_miss += 1
+            self.log(f"⚠ 地图没确认打开（连续 {self._map_sig_miss} 次）→ "
+                     "这次不点地图点位，避免点进世界里把角色走偏")
+            if self._map_sig_miss >= 3:
+                self._map_sig_miss = 0
+                self.drop_map_sigs()
+                self.log("连续 3 次对不上地图样本 → 已清空样本，"
+                         "下次开图会重新学习（换地图 / 改窗口分辨率会出现）")
+            return False
 
     def recover_ui(self, reason: str = "") -> None:
         """点歪了 / 超时没等到弹窗：先把可能开着的界面关掉，让「开地图」是干净的。
@@ -2087,8 +2421,14 @@ class DungeonRunner:
         except (TypeError, ValueError):
             return point
 
-    def _click_map_point(self, point, reference=None) -> bool:
-        """点地图点位；日志记录点击是否生效（默认不重试）。"""
+    def _click_map_point(self, point, reference=None,
+                         expect_map: bool = False) -> bool:
+        """点地图点位；日志记录点击是否生效。
+
+        expect_map=True：点之前已经确认地图是开着的。点完如果地图还开着，
+        说明这一下没有落到地图上（或者游戏不自动关图），就再重点一次——
+        此时还在地图上，再点同一个点不会走偏。
+        """
         try:
             self.log(f"点地图 ({(float(point[0])):.3f}, {(float(point[1])):.3f})"
                      f" 窗口 {getattr(self.game, 'client_size', '?')}")
@@ -2106,6 +2446,13 @@ class DungeonRunner:
             return True
         diff = self.frame_diff(reference, fr)
         self.log(f"点地图后画面差异 {diff:.2f}")
+        if expect_map and self.looks_like_map(fr):
+            self.log("⚠ 点完地图还开着 → 这一下可能没点中，重点一次"
+                     "（还在地图上，安全）")
+            self.game.sleep(0.2)
+            ok = self.game.click_norm(point)
+            self.log("[重试] " + ("成功" if ok else "失败"))
+            return ok
         cfg = self.p.get("detect") or {}
         if bool(cfg.get("click_retry", False)) and diff < 0.03:
             self.log("[重试] 点击后画面几乎没变化 → 再点一次")
@@ -2134,11 +2481,15 @@ class DungeonRunner:
         # 整段「切前台 → 开地图 → 点地图」拿住输入锁：多开时别的窗口
         # 不能在这中间把前台/光标抢走，避免地图开了但点没落到本窗口。
         with _INPUT_LOCK:
-            self.open_map()
-            # 记一张「地图开着」的截图：点完点位后如果地图已经自动关了，
-            # 就不需要再按 ESC（否则 ESC 会打开设置菜单）。
-            map_ref = self.grab()
-            if not self._click_map_point(point, map_ref):
+            if not self.open_map():
+                self.log(f"「{desc}」：地图没确认打开 → 这次不点，避免走偏"
+                         "（下次会重试；连续出现请看 flow_debug.log）")
+                return False
+            confirmed = bool(self._map_sigs)
+            # 记一张「地图开着」的截图：**只有确认过**才拿它当参考，
+            # 世界帧当参考会让 close_map / 回收界面盲按 ESC。
+            map_ref = self._last_map_frame if confirmed else self.grab()
+            if not self._click_map_point(point, map_ref, expect_map=confirmed):
                 self.log(f"点击「{desc}」失败")
                 return False
             self.release_focus()
@@ -3723,7 +4074,10 @@ class DungeonRunner:
                      f"({nx:.3f}, {ny:.3f})"
                      + ("（先开地图）" if open_map else ""))
             if open_map:
-                self.open_map()
+                if not self.open_map():
+                    self.log(f"[试运行] {i}/{total} {label}：地图没确认打开，跳过这次点击")
+                    bad += 1
+                    continue
             ok = self.game.click_norm((nx, ny))
             self.release_focus()
             if open_map:

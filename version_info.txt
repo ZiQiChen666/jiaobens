@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 27, 17, 0),
-    prodvers=(3, 27, 17, 0),
+    filevers=(3, 27, 18, 0),
+    prodvers=(3, 27, 18, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.27.17（重叠窗口：整段加锁+置顶+必要时临时隐藏遮挡，不改窗口大小）'),
-        StringStruct('FileVersion', '3.27.17.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.27.18（开地图确认才点：没确认到地图就不点，修多开一个号走偏）'),
+        StringStruct('FileVersion', '3.27.18.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.27.17.0')
+        StringStruct('ProductVersion', '3.27.18.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

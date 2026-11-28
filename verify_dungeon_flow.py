@@ -1735,6 +1735,142 @@ r9 = df.DungeonRunner(g9, build_profile(), log=lambda _s: None, stop_event=stop)
 r9.run_round()
 check("停止事件立即生效", g9.t < 10.0, f"t={g9.t:.1f}")
 
+# ---- 10) 开地图确认（多开“一个号走偏”的修复）---------------------------
+# 旧逻辑只看“按 M 前后画面差异 ≥0.15”，但实测世界→地图只有 0.10~0.14，
+# 世界自己在动也有 0.05~0.11 → 基本永远不会“确认开图”，于是盲点地图点，
+# 地图没开时点到世界里 → 角色朝那个方向走 = 走偏。
+# 现在：记一张地图画面特征，有明显样本时“确认才点”。
+import os as _os
+import tempfile as _tempfile
+
+_SIG_DIR = _tempfile.mkdtemp(prefix="cck_sig_")
+_ORIG_SIG_PATH = df.map_sig_store_path
+df.map_sig_store_path = lambda: _os.path.join(_SIG_DIR, "map_sig.json")
+df._MAP_SIG_CACHE.clear()
+
+_SW, _SH = 200, 120
+
+
+def _world_frame(marker: int = 0):
+    arr = np.full((_SH, _SW, 4), 40, np.uint8)
+    arr[..., 3] = 255
+    arr[30:60, 20:60] = [60, 130, 200, 255]
+    if marker:
+        arr[70:80, 100 + marker:120 + marker] = [200, 90, 60, 255]
+    return (_SW, _SH, arr.tobytes())
+
+
+def _map_frame(marker: int = 0):
+    # 整屏亮色面板 + 网格：和世界画面在 12×12 特征上差异巨大
+    arr = np.full((_SH, _SW, 4), 205, np.uint8)
+    arr[..., 3] = 255
+    arr[::8, :] = [120, 120, 120, 255]
+    arr[:, ::8] = [120, 120, 120, 255]
+    arr[10:16, 10:18] = [230, 60, 60, 255]
+    if marker:
+        arr[95:105, 20 + marker:30 + marker] = [30, 200, 60, 255]
+    return (_SW, _SH, arr.tobytes())
+
+
+class MapToggleGame(FakeGame):
+    """地图开/关的假窗口：按 M 切换；broken=True 时按了没反应。"""
+
+    client_size = (1280, 720)     # 只为让样本 key 稳定（帧仍是小图，不走 OCR）
+
+    def __init__(self, start_open=False, broken=False):
+        super().__init__()
+        self.map_open = bool(start_open)
+        self.broken = bool(broken)
+
+    def ensure_foreground(self):
+        return True
+
+    def tap(self, name):
+        self.actions.append(("tap", name))
+        if name == "m" and not self.broken:
+            self.map_open = not self.map_open
+        return True
+
+    def grab(self):
+        self.grab_count += 1
+        return _map_frame() if self.map_open else _world_frame()
+
+
+try:
+    _sig_map = df.map_signature(_map_frame())
+    _sig_map2 = df.map_signature(_map_frame(marker=6))
+    _sig_world = df.map_signature(_world_frame(marker=6))
+    check("地图样本：整屏 12×12 特征 144 个数", len(_sig_map) == 144,
+          str(len(_sig_map)))
+    check("地图样本：地图 vs 地图（标记动了）很像",
+          df.map_sig_similarity(_sig_map, _sig_map2) >= 0.55,
+          f"{df.map_sig_similarity(_sig_map, _sig_map2):.2f}")
+    check("地图样本：地图 vs 世界完全不像",
+          df.map_sig_similarity(_sig_map, _sig_world) < 0.55,
+          f"{df.map_sig_similarity(_sig_map, _sig_world):.2f}")
+    check("OCR 文字识别：认得出地图界面",
+          df.text_looks_like_map("地图 说明 当前所在 传送 ")
+          and not df.text_looks_like_map("经验增加0 获得【青椒】×2 设置"))
+
+    # 已经开着 → 不再按 M（再按就关掉，接着点就走偏）
+    g_open = MapToggleGame(start_open=True)
+    r_open = df.DungeonRunner(g_open, build_profile(), log=lambda _s: None)
+    r_open._map_sigs = [list(_sig_map)]
+    _ok_open = r_open.open_map()
+    _open_m = [a for a in g_open.actions if a == ("tap", "m")]
+    check("地图已开：直接认下来，不再按 M",
+          _ok_open is True and len(_open_m) == 0 and r_open._last_map_frame,
+          f"ok={_ok_open} taps={len(_open_m)}")
+
+    # 关着 → 按一次 M，确认到地图才算开
+    g_closed = MapToggleGame(start_open=False)
+    r_closed = df.DungeonRunner(g_closed, build_profile(), log=lambda _s: None)
+    r_closed._map_sigs = [list(_sig_map)]
+    _ok_closed = r_closed.open_map()
+    _closed_m = [a for a in g_closed.actions if a == ("tap", "m")]
+    check("地图关着：按 M 一次并确认到地图",
+          _ok_closed is True and len(_closed_m) == 1,
+          f"ok={_ok_closed} taps={len(_closed_m)}")
+
+    # 按 M 也没反应 → 不许点地图点（宁可不走，也不走偏）
+    g_stuck = MapToggleGame(start_open=False, broken=True)
+    r_stuck = df.DungeonRunner(g_stuck, build_profile(), log=lambda _s: None)
+    r_stuck._map_sigs = [list(_sig_map)]
+    _ok_stuck = r_stuck._goto((0.20, 0.30), 1.0, "走偏测试点")
+    _stuck_clicks = [a for a in g_stuck.actions if a[0] == "click"]
+    _stuck_m = [a for a in g_stuck.actions if a == ("tap", "m")]
+    check("地图开不了：_goto 直接失败、一次地图点都不点（不盲点）",
+          _ok_stuck is False and len(_stuck_clicks) == 0 and len(_stuck_m) >= 2,
+          f"ok={_ok_stuck} click={len(_stuck_clicks)} m={len(_stuck_m)}")
+    check("地图开不了：不把世界画面当“地图帧”（回收界面不会盲按 ESC）",
+          r_stuck._last_map_frame is None)
+
+    # OCR 误判保护：认到“地图”但画面和按 M 前一模一样 → 不能记样本
+    g_false = MapToggleGame(start_open=False, broken=True)
+    r_false = df.DungeonRunner(g_false, build_profile(), log=lambda _s: None)
+    _frame_same = _world_frame(marker=2)
+    check("OCR 误判保护：画面和按 M 前一样 → 不记地图样本",
+          r_false.learn_map_sig(_frame_same, before=_frame_same) is False
+          and len(r_false._map_sigs) == 0)
+
+    # 样本落盘 / 下次直接读
+    _tmp_runner = df.DungeonRunner(MapToggleGame(), build_profile(),
+                                  log=lambda _s: None)
+    _tmp_runner._map_sigs = [list(_sig_map)]
+    _tmp_runner._store_map_sigs()
+    _store = df._read_map_sig_store()
+    _key = _tmp_runner.map_sig_key()
+    check("地图样本会落盘（多开/下次运行复用）",
+          isinstance(_store.get(_key), list) and len(_store[_key]) >= 1,
+          str(list(_store)))
+    df._MAP_SIG_CACHE.clear()
+    check("地图样本能从盘里读回来",
+          len(df.DungeonRunner(MapToggleGame(), build_profile(),
+                               log=lambda _s: None)._map_sigs) >= 1)
+finally:
+    df.map_sig_store_path = _ORIG_SIG_PATH
+    df._MAP_SIG_CACHE.clear()
+
 print()
 if fails:
     print("FAIL:", fails)

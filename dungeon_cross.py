@@ -391,36 +391,12 @@ class CrossRunner(df.DungeonRunner):
             idx = 0
         return points[max(0, min(idx, len(points) - 1))]
 
-    def open_map(self) -> None:            # 用跨图自己的开图键
-        key = self.map_key()
-        before = self.grab()
-        self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
-        # 多开时后台窗口对 M 处理很慢/画面不更新：先切前台再按 M
-        try:
-            self.game.ensure_foreground()
-            self.game.sleep(0.15)
-        except Exception:
-            pass
-        self.game.tap(key)
-        opened = False
-        last = before
-        deadline = self.game.now() + 2.4
-        while not self._stopping() and self.game.now() < deadline:
-            self.game.sleep(0.3)
-            cur = self.grab()
-            if cur is None:
-                continue
-            last = cur
-            if before is not None and self.frame_diff(before, cur) >= 0.15:
-                opened = True
-                break
-        after = last
-        if after is not None:
-            self._last_map_frame = after
-        if before is not None and after is not None:
-            diff = self.frame_diff(before, after)
-            flag = "" if opened else "（画面差异小；本游戏地图可能截不到，不代表没开）"
-            self.log(f"开地图后画面差异 {diff:.2f}{flag}")
+    def open_map_key(self) -> str:
+        """跨图用自己的开图键（cross.map_key）。"""
+        return self.map_key()
+
+    # 开地图 / 确认地图开着 全部走 DungeonRunner.open_map（共用地图样本），
+    # 不再在这里复制一份旧逻辑（以前两份逻辑已经跑偏了）。
 
     def close_map(self, force: bool = False, reference=None) -> None:
         """点完点位把地图关掉（不然一直挂着地图，人物不走/点不到东西）。
@@ -434,6 +410,13 @@ class CrossRunner(df.DungeonRunner):
             self.log("不关地图（配置关闭：不主动按 ESC，避免打开设置）")
             return
         key = str(crop.get("close_key") or "esc")
+        if reference is None:
+            # 只有“确认过是地图”的帧才能当参考（世界帧比下去会误判成地图还开着）
+            reference = self._last_map_frame
+        if reference is None:
+            self.log(f"关地图：没有地图参考 → 不按「{key}」"
+                     "（盲按 ESC 会把设置菜单打开）")
+            return
         # 只有“画面还像地图”才按 ESC；点完地图如果已经自动关图，
         # 再按 ESC 会把设置菜单打开（之前 0.10 阈值太敏感，0.09~0.13
         # 其实是地图还开着、只是标记动了，所以阈值放到 0.20）。
@@ -448,9 +431,8 @@ class CrossRunner(df.DungeonRunner):
                     return
                 self.log(f"关地图：画面还像地图（差异 {diff:.2f}）→ 按「{key}」")
             else:
-                self.log(f"关地图：截图失败 → 按「{key}」")
-        else:
-            self.log(f"关地图：没有地图参考 → 按「{key}」")
+                self.log(f"关地图：截图失败 → 跳过 ESC（避免打开设置）")
+                return
         self.game.tap(key)
         self.game.sleep(0.35)
         self.log_gray_probe("关地图ESC后")
@@ -488,9 +470,16 @@ class CrossRunner(df.DungeonRunner):
                 with df._INPUT_LOCK:
                     map_ref = None
                     if open_map:
-                        self.open_map()
-                        map_ref = self.grab()
-                    if not self._click_map_point(pt, map_ref):
+                        if not self.open_map():
+                            self.log(f"{desc} 第 {i} 步：地图没确认打开 → "
+                                     "这次不点，避免走偏")
+                            return False
+                        confirmed = bool(self._map_sigs)
+                        map_ref = (self._last_map_frame if confirmed
+                                   else self.grab())
+                    if not self._click_map_point(
+                            pt, map_ref,
+                            expect_map=bool(open_map and self._map_sigs)):
                         self.log(f"{desc} 第 {i} 步：点击失败")
                         return False
                     self.release_focus()
