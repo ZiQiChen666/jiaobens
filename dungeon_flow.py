@@ -213,12 +213,14 @@ DEFAULT_PROFILE: dict = {
         "sim": 0.80,        # 主相似度阈值
         "sim_loose": 0.60,  # 宽松阈值（配合 ink 占比一起判断）
         "ink_min": 0.05,    # 宽松判定时要求的“区域有东西”比例
-        # 画面突然变灰（设置/菜单界面）时自动按 ESC 退出，避免卡住挂机
-        "settings_esc": True,
+        # 画面突然变灰（设置/菜单界面）时自动按 ESC 退出。
+        # 默认关闭：之前会把灰色地图/画面误判成设置菜单，导致乱按 ESC。
+        "settings_esc": False,
         "settings_check_every": 12.0,   # 挂机时多久看一眼（秒）
         "settings_cooldown": 30.0,      # 退出设置后多久内不再重复查
-        # 地图点下去后如果画面几乎没变（第一下被前台切换/卡顿吃掉）就再点一次
-        "click_retry": True,
+        # 地图点下去后如果画面几乎没变就再点一次。默认关闭（先观察日志）。
+        "click_retry": False,
+        "safe_esc_ver": 0,
     },
     "retry": {"rounds": 0, "gap": 8.0, "max_fail": 3},
 }
@@ -363,6 +365,16 @@ def load_profile(path: Optional[str] = None) -> dict:
 
 def _normalize_profile(p: dict) -> dict:
     """把旧版标定的“太严”阈值调松，否则弹窗明明在也识别不到。"""
+    # v3.27.8：之前的“变灰自动ESC / 点击重试”默认打开后误判严重，
+    # 对旧标定强制关一次；以后用户在界面上重新勾选会保留。
+    try:
+        det = p.setdefault("detect", {})
+        if isinstance(det, dict) and int(det.get("safe_esc_ver", 0) or 0) < 1:
+            det["settings_esc"] = False
+            det["click_retry"] = False
+            det["safe_esc_ver"] = 1
+    except Exception:
+        pass
     loose_defaults = {"sim": 0.80, "sim_loose": 0.60, "ink_min": 0.05}
     try:
         for group, key in (("enter", "dialog"), ("exit", "dialog"),
@@ -1262,47 +1274,60 @@ class DungeonRunner:
         except Exception:
             return 1.0
 
-    def settings_overlay_visible(self, frame=None) -> bool:
-        """画面是不是“整片变灰”的菜单/设置界面。
-
-        游戏里按 ESC 多按一下会弹出设置菜单，整屏会被灰化、饱和度明显下降；
-        这里用「近灰像素占比 + 平均饱和度 + 亮度波动」一起判断，避免把灰色地形误判。
-        阈值故意取得很严（宁可漏判，不要挂机时乱按 ESC）。
-        """
-        cfg = self.p.get("detect") or {}
-        if not bool(cfg.get("settings_esc", True)):
-            return False
+    def gray_metrics(self, frame=None):
+        """返回画面灰度指标 dict，拿不到返回 None。只计算、不按 ESC。"""
         fr = self.grab() if frame is None else frame
         if fr is None:
-            return False
+            return None
         try:
             arr = frame_array(fr)[:, :, :3].astype(np.int16)
             h, w = arr.shape[:2]
             if h <= 0 or w <= 0:
-                return False
+                return None
             step = max(1, min(h, w) // 48)
             small = arr[::step, ::step]
-            r, g, b = small[..., 0], small[..., 1], small[..., 2]
+            b, g, r = small[..., 0], small[..., 1], small[..., 2]
             mx = np.maximum(np.maximum(r, g), b)
             mn = np.minimum(np.minimum(r, g), b)
             sat = mx - mn
             val = (r + g + b) // 3
-            frac = float((sat <= 16).mean())
-            mean_sat = float(sat.mean())
-            val_std = float(val.std())
-            val_mean = float(val.mean())
-            self._gray_metrics = (frac, mean_sat, val_std, val_mean)
-            # 设置菜单的灰：整屏几乎没有颜色、亮度中等且很均匀。
-            # 要求 val_mean>=55 是为了避开很暗的场景（暗场景不是菜单）。
-            gray = (frac >= 0.86 and mean_sat <= 12.0
-                    and val_std <= 45.0 and 55.0 <= val_mean <= 205.0)
-            if gray:
-                self.log(f"画面变灰：近灰 {frac * 100:.0f}% / "
-                         f"饱和度 {mean_sat:.0f} / 亮度波动 {val_std:.0f} / "
-                         f"亮度 {val_mean:.0f}")
-            return gray
+            return {
+                "frac": float((sat <= 16).mean()),
+                "sat": float(sat.mean()),
+                "std": float(val.std()),
+                "val": float(val.mean()),
+            }
         except Exception:
+            return None
+
+    def log_gray_probe(self, where: str, frame=None) -> None:
+        """把当前画面的灰度指标写日志（用于调阈值，不按 ESC）。"""
+        m = self.gray_metrics(frame)
+        if not m:
+            return
+        self.log(f"[灰检测] {where}: 近灰 {m['frac'] * 100:.0f}% / "
+                 f"饱和 {m['sat']:.0f} / 亮度波动 {m['std']:.0f} / "
+                 f"亮度 {m['val']:.0f}")
+
+    def settings_overlay_visible(self, frame=None) -> bool:
+        """画面是不是“整片变灰”的菜单/设置界面。
+
+        默认关闭（之前误判导致乱按 ESC）；需在 detect.settings_esc 里显式打开。
+        阈值很严：近灰≥86%、平均饱和度≤12、亮度均匀且不特别暗。
+        """
+        cfg = self.p.get("detect") or {}
+        if not bool(cfg.get("settings_esc", False)):
             return False
+        m = self.gray_metrics(frame)
+        if not m:
+            return False
+        gray = (m["frac"] >= 0.86 and m["sat"] <= 12.0
+                and m["std"] <= 45.0 and 55.0 <= m["val"] <= 205.0)
+        if gray:
+            self.log(f"画面变灰：近灰 {m['frac'] * 100:.0f}% / "
+                     f"饱和 {m['sat']:.0f} / 波动 {m['std']:.0f} / "
+                     f"亮度 {m['val']:.0f}")
+        return gray
 
     def clear_settings_overlay(self, where: str = "") -> bool:
         """如果画面变灰（设置/菜单界面），按 ESC 退出去。返回是否处理过。"""
@@ -1724,9 +1749,15 @@ class DungeonRunner:
     # -- 动作 --
     def open_map(self) -> None:
         key = self._key("open_map", "m")
-        self.log(f"按「{key}」开地图")
+        before = self.grab()
+        self.log(f"按「{key}」开地图（窗口 {getattr(self.game, 'client_size', '?')}）")
         self.game.tap(key)
         self.game.sleep(0.8)
+        after = self.grab()
+        if before is not None and after is not None:
+            diff = self.frame_diff(before, after)
+            flag = "（画面几乎没变，地图可能没开）" if diff < 0.02 else ""
+            self.log(f"开地图后画面差异 {diff:.2f}{flag}")
 
     def recover_ui(self, reason: str = "") -> None:
         """点歪了 / 超时没等到弹窗：先把可能开着的界面关掉，让「开地图」是干净的。
@@ -1738,12 +1769,13 @@ class DungeonRunner:
         esc_times = max(0, int(enter.get("recover_esc", 1) or 0))
         if reason:
             self.log(f"回收界面：{reason}")
-        for _ in range(esc_times):
+        for i in range(esc_times):
             if self._stopping():
                 return
+            self.log(f"[ESC] 回收界面 → 按 ESC（{i + 1}/{esc_times}）")
             self.game.tap(self._key("close_ui", "esc"))
             self.game.sleep(0.35)
-        # 回收时多按一下 ESC 可能打开设置菜单 → 变灰就再退出去
+        self.log_gray_probe("回收界面ESC后")
         self.clear_settings_overlay("回收界面后")
         self.gap("回收界面后缓冲")
 
@@ -1878,20 +1910,30 @@ class DungeonRunner:
             return point
 
     def _click_map_point(self, point, reference=None) -> bool:
-        """点地图点位；如果点完画面几乎没变化，重试一次（第一下可能被吃）。"""
+        """点地图点位；日志记录点击是否生效（默认不重试）。"""
+        try:
+            self.log(f"点地图 ({(float(point[0])):.3f}, {(float(point[1])):.3f})"
+                     f" 窗口 {getattr(self.game, 'client_size', '?')}")
+        except (TypeError, ValueError, IndexError):
+            pass
         ok = self.game.click_norm(point)
-        if not ok or reference is None:
-            return ok
-        cfg = self.p.get("detect") or {}
-        if not bool(cfg.get("click_retry", True)):
+        if not ok:
+            self.log("点地图：点击发送失败")
+            return False
+        if reference is None:
             return True
         self.game.sleep(0.35)
         fr = self.grab()
-        if fr is not None and self.frame_diff(reference, fr) < 0.03:
-            self.log("点击后画面几乎没变化（第一下可能被吃）→ 再点一次")
+        if fr is None:
+            return True
+        diff = self.frame_diff(reference, fr)
+        self.log(f"点地图后画面差异 {diff:.2f}")
+        cfg = self.p.get("detect") or {}
+        if bool(cfg.get("click_retry", False)) and diff < 0.03:
+            self.log("[重试] 点击后画面几乎没变化 → 再点一次")
             self.game.sleep(0.25)
             ok = self.game.click_norm(point)
-            self.log("重试点击：" + ("成功" if ok else "失败"))
+            self.log("[重试] " + ("成功" if ok else "失败"))
         return ok
 
     def _goto(self, point, wait: float, desc: str,
@@ -3289,11 +3331,10 @@ class DungeonRunner:
             return False
         self.game.sleep(gap)
         for i in range(esc_times):
-            self.log(f"按 ESC 回主界面（{i + 1}/{esc_times}）")
+            self.log(f"[ESC] 放仓库后回主界面（{i + 1}/{esc_times}）")
             self.game.tap("esc")
             self.game.sleep(gap)
-        # 有的游戏放完一键放入会自己关仓库，第二下 ESC 就成了“打开设置”：
-        # 这里直接识别变灰并退出去。
+        self.log_gray_probe("放仓库ESC后")
         self.clear_settings_overlay("放仓库后")
         self.release_focus()
         return True

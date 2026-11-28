@@ -350,8 +350,8 @@ _g_auto = _FrameGame(_different_frame())
 _r_auto = dc.CrossRunner(_g_auto, build_profile(), log=lambda _s: None)
 _r_auto.close_map(reference=make_frame())   # 参考=地图开着；当前=已回游戏画面
 _taps_auto = [a[1] for a in _g_auto.actions if a[0] == "tap"]
-check("地图已自动关 → 不再按 ESC（避免打开设置）",
-      "esc" not in _taps_auto, str(_taps_auto))
+check("关地图仍然按 ESC（不再根据画面差异跳过，避免地图没关→走丢）",
+      "esc" in _taps_auto, str(_taps_auto))
 
 # ---- 2d) 去程 / 回程 试运行 ----------------------------------------
 p_tg = _profile_with_dungeon()

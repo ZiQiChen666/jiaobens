@@ -398,19 +398,19 @@ class CrossRunner(df.DungeonRunner):
         crop = self.cross()
         if not force and not bool(crop.get("close_map_after_click", True)):
             return
+        diff = None
         if reference is not None:
             fr = self.grab()
             if fr is not None:
                 diff = self.frame_diff(reference, fr)
-                if diff >= 0.10:
-                    self.log(f"地图已自动关闭（画面差异 {diff:.2f}）"
-                             "→ 跳过 ESC（避免打开设置界面）")
-                    self.clear_settings_overlay("关地图后")
-                    return
-                self.log(f"地图还开着（画面差异 {diff:.2f}）→ 按 ESC 关图")
         key = str(crop.get("close_key") or "esc")
+        # 恢复成一直按关图键（之前根据画面差异跳过 ESC，结果地图没关、
+        # 下一步再按 M 反而把地图关掉，点击落到世界 → 角色走丢）
+        self.log(f"关地图：按「{key}」"
+                 + (f"（点完画面差异 {diff:.2f}）" if diff is not None else ""))
         self.game.tap(key)
         self.game.sleep(0.35)
+        self.log_gray_probe("关地图ESC后")
         self.clear_settings_overlay("关地图后")
 
     def after_map_click(self, reference=None) -> None:
