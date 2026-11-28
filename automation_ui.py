@@ -874,11 +874,10 @@ class AutomationTab(QWidget):
                                         if self.multi_buttons[i].text() == "开始"])
         btn_stop_all = QPushButton("全部停止")
         btn_stop_all.clicked.connect(self._stop_all)
-        btn_arrange = QPushButton("自动排列（不重叠）")
+        btn_arrange = QPushButton("恢复标定大小(1280x720)")
         btn_arrange.setToolTip(
-            "把已选窗口排成 2x2 不重叠网格（自动保持 16:9）。\n"
-            "解决窗口叠在一起、点击落到兄弟窗口导致寻路异常。")
-        btn_arrange.clicked.connect(self._arrange_multi)
+            "自动排列/缩放窗口会让画面比例变化，标定点位和疲劳区域就失效了；这个按钮把窗口客户区恢复成 1280x720（位置不变），点位就能重新对上。")
+        btn_arrange.clicked.connect(self._restore_multi)
         row.addWidget(self.btn_refresh_windows)
         row.addWidget(btn_names)
         row.addWidget(btn_arrange)
@@ -892,16 +891,16 @@ class AutomationTab(QWidget):
         g.addLayout(row, 4, 0, 1, 6)
         return box
 
-    def _arrange_multi(self) -> None:
+    def _restore_multi(self) -> None:
         if any(t.isRunning() for t in self.threads.values()):
-            self._log("有窗口在运行，先停止再自动排列")
+            self._log("有窗口在运行，先停止再恢复窗口大小")
             return
         hwnds = [c.currentData() for c in self.multi_combos if c.currentData()]
         if not hwnds:
             QMessageBox.information(self, "没有窗口", "先在多开里选好窗口。")
             return
-        n = df.arrange_windows(hwnds, cols=2)
-        self._log(f"已把 {n} 个游戏窗口排成不重叠网格（16:9，自动缩放）")
+        n = df.restore_window_size(hwnds, df.DEFAULT_CLIENT_SIZE)
+        self._log(f"已把 {n} 个窗口客户区恢复成 1280x720（点位/疲劳区域可继续用）")
         self._refresh_windows()
 
     def _refresh_slot_name(self, index: int) -> None:

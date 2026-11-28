@@ -3814,6 +3814,44 @@ def arrange_windows(hwnds, cols: int = 2) -> int:
     return done
 
 
+DEFAULT_CLIENT_SIZE = (1280, 720)
+
+
+def restore_window_size(hwnds, size=DEFAULT_CLIENT_SIZE) -> int:
+    """把窗口客户区恢复成标定时的大小（默认 1280x720），位置不变。
+
+    自动重排/缩放窗口会让游戏画面比例变化，标定点位/疲劳区域就对不上了；
+    这个按钮用来把窗口恢复到能用的尺寸。
+    """
+    wins = [int(h) for h in (hwnds or []) if h]
+    if not wins:
+        return 0
+    try:
+        cw, ch = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        cw, ch = DEFAULT_CLIENT_SIZE
+    done = 0
+    for hwnd in wins:
+        try:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+                time.sleep(0.15)
+            wr = win32gui.GetWindowRect(hwnd)
+            cr = win32gui.GetClientRect(hwnd)
+            bw = (int(wr[2]) - int(wr[0])) - (int(cr[2]) - int(cr[0]))
+            bh = (int(wr[3]) - int(wr[1])) - (int(cr[3]) - int(cr[1]))
+            win32gui.SetWindowPos(
+                hwnd, 0, int(wr[0]), int(wr[1]),
+                int(cw) + max(0, bw), int(ch) + max(0, bh),
+                win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+            )
+            done += 1
+            time.sleep(0.12)
+        except Exception:
+            continue
+    return done
+
+
 def list_windows(keyword: str = "") -> list[tuple[int, str]]:
     """列出候选游戏窗口。
 
