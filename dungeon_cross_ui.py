@@ -663,6 +663,13 @@ class CrossTab(QWidget):
         self.edit_map_key.setFixedWidth(70)
         self.edit_map_key.editingFinished.connect(self._save_from_ui)
         row_map.addWidget(self.edit_map_key)
+        self.chk_settings_esc = QCheckBox("画面变灰自动ESC")
+        self.chk_settings_esc.setChecked(True)
+        self.chk_settings_esc.setToolTip(
+            "挂机时每 12 秒看一眼；只有「整屏变灰」才按 ESC 退出，\n"
+            "正常画面只后台截图判断，不切窗口、不按键。")
+        self.chk_settings_esc.toggled.connect(self._save_from_ui)
+        row_map.addWidget(self.chk_settings_esc)
         row_map.addStretch(1)
         g.addLayout(row_map, 8, 0, 1, 6)
 
@@ -1109,6 +1116,8 @@ class CrossTab(QWidget):
                 bool((p.get("mount") or {}).get("enabled", True)))
             self.chk_close_map.setChecked(
                 bool(cross.get("close_map_after_click", True)))
+            self.chk_settings_esc.setChecked(
+                bool((p.get("detect") or {}).get("settings_esc", True)))
             self.edit_close_key.setText(str(cross.get("close_key") or "esc"))
             self.edit_map_key.setText(str(cross.get("map_key") or "m"))
             self._refresh_mappings()
@@ -2016,6 +2025,8 @@ class CrossTab(QWidget):
         p["click_mode"] = ("real" if self.chk_click_real.isChecked()
                            else "background")
         cross["close_map_after_click"] = bool(self.chk_close_map.isChecked())
+        p.setdefault("detect", {})["settings_esc"] = bool(
+            self.chk_settings_esc.isChecked())
         cross["close_key"] = self.edit_close_key.text().strip() or "esc"
         cross["map_key"] = self.edit_map_key.text().strip() or "m"
         self._save()

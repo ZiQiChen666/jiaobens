@@ -904,6 +904,13 @@ class DungeonTab(QWidget):
         self.spin_sim_loose = self._dspin(0.20, 0.95, 0.60, None, 0, 0)
         self.spin_sim_loose.setSingleStep(0.05)
         row_sim.addWidget(self.spin_sim_loose)
+        self.chk_settings_esc = QCheckBox("画面变灰自动ESC（退出设置界面）")
+        self.chk_settings_esc.setChecked(True)
+        self.chk_settings_esc.setToolTip(
+            "挂机时每 12 秒看一眼；只有「整屏变灰」才按 ESC，\n"
+            "正常画面只后台截图判断，不切窗口、不按键。")
+        self.chk_settings_esc.toggled.connect(self._save_from_ui)
+        row_sim.addWidget(self.chk_settings_esc)
         row_sim.addStretch(1)
         g.addLayout(row_sim, 14, 0, 1, 4)
 
@@ -1427,6 +1434,8 @@ class DungeonTab(QWidget):
             detect = p.get("detect") or {}
             self.spin_sim.setValue(float(detect.get("sim", 0.80)))
             self.spin_sim_loose.setValue(float(detect.get("sim_loose", 0.60)))
+            self.chk_settings_esc.setChecked(
+                bool(detect.get("settings_esc", True)))
             self.chk_pickup_on_a.setChecked(bool(farm.get("pickup_on_a", True)))
             self.spin_action_gap.setValue(float(p.get("action_gap", 1.0)))
             self.spin_rounds.setValue(int((p.get("retry") or {}).get("rounds", 0) or 0))
@@ -1604,6 +1613,7 @@ class DungeonTab(QWidget):
         p.setdefault("detect", {}).update({
             "sim": float(self.spin_sim.value()),
             "sim_loose": float(self.spin_sim_loose.value()),
+            "settings_esc": bool(self.chk_settings_esc.isChecked()),
         })
         p.setdefault("retry", {})["rounds"] = int(self.spin_rounds.value())
         p["allow_grab"] = bool(self.chk_allow_grab.isChecked())

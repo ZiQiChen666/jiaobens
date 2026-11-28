@@ -215,6 +215,8 @@ DEFAULT_PROFILE: dict = {
         "ink_min": 0.05,    # 宽松判定时要求的“区域有东西”比例
         # 画面突然变灰（设置/菜单界面）时自动按 ESC 退出，避免卡住挂机
         "settings_esc": True,
+        "settings_check_every": 12.0,   # 挂机时多久看一眼（秒）
+        "settings_cooldown": 30.0,      # 退出设置后多久内不再重复查
     },
     "retry": {"rounds": 0, "gap": 8.0, "max_fail": 3},
 }
@@ -1297,7 +1299,9 @@ class DungeonRunner:
             self.game.sleep(0.45)
             if not self.settings_overlay_visible():
                 self.log("设置界面已退出，继续")
+                self._settings_cleared_at = self.game.now()
                 return True
+        self._settings_cleared_at = self.game.now()
         self.log("连按 ESC 后画面还是灰的，先继续（可能不是设置界面）")
         return True
 
@@ -3002,7 +3006,18 @@ class DungeonRunner:
         next_potion = 0.0
         next_pickup = pickup_every
         next_hp_check = 0.0
-        next_ui_check = 0.0
+        _detect_cfg = self.p.get("detect") or {}
+        try:
+            ui_every = max(3.0, float(
+                _detect_cfg.get("settings_check_every", 12.0) or 12.0))
+        except (TypeError, ValueError):
+            ui_every = 12.0
+        try:
+            ui_cool = max(0.0, float(
+                _detect_cfg.get("settings_cooldown", 30.0) or 0.0))
+        except (TypeError, ValueError):
+            ui_cool = 30.0
+        next_ui_check = ui_every
         next_timer_potion = 0.0
         hp_low = False
         hp_low_logged = False
@@ -3013,10 +3028,13 @@ class DungeonRunner:
         bg_warned = False
         while not self._stopping():
             elapsed = self.game.now() - start
-            # 兜底：挂机时每 6 秒看一眼是不是被 ESC 打开了设置/菜单界面（整屏变灰）。
+            # 兜底：挂机时每隔 settings_check_every 秒看一眼是不是被 ESC
+            # 打开了设置/菜单界面（整屏变灰）。正常画面只截图判断，不切界面、不按键。
             if elapsed >= next_ui_check:
-                next_ui_check = elapsed + 6.0
-                self.clear_settings_overlay(f"{desc}中")
+                next_ui_check = elapsed + ui_every
+                last = getattr(self, "_settings_cleared_at", 0.0)
+                if not last or (self.game.now() - last) >= ui_cool:
+                    self.clear_settings_overlay(f"{desc}中")
             # 先查疲劳：farm_round 里 seconds 可能正好等于 fatigue_every，
             # 如果先判断「到点结束」就永远查不到疲劳，会死在挂机循环里。
             if watch and elapsed >= next_fatigue:
