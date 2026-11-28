@@ -609,6 +609,32 @@ check("切换映射能恢复去/回程路径",
       and len(p_apply["cross"]["back_steps"]) == 1,
       str(p_apply["cross"].get("go_steps")))
 
+# 多开：两个窗口各用不同映射，互不影响
+import json as _json
+_pa = build_profile()
+_pa["cross"]["farm_points"][0]["name"] = "小怪A"
+_pa["farm"]["boss_pt"] = [0.11, 0.22]
+_snap_a = dc.mapping_snapshot(_pa)
+_pb = build_profile()
+_pb["cross"]["farm_points"][0]["name"] = "小怪B"
+_pb["farm"]["boss_pt"] = [0.77, 0.88]
+_snap_b = dc.mapping_snapshot(_pb)
+
+def _slot_profile(snap):
+    prof = _json.loads(_json.dumps(build_profile()))
+    dc.apply_mapping(prof, snap)
+    return dc.normalize(prof)
+
+_p_slot_a = _slot_profile(_snap_a)
+_p_slot_b = _slot_profile(_snap_b)
+check("多开两个窗口各用不同映射（小怪/BOSS 都不串）",
+      _p_slot_a["cross"]["farm_points"][0]["name"] == "小怪A"
+      and _p_slot_b["cross"]["farm_points"][0]["name"] == "小怪B"
+      and _p_slot_a["farm"]["boss_pt"] == [0.11, 0.22]
+      and _p_slot_b["farm"]["boss_pt"] == [0.77, 0.88],
+      str((_p_slot_a["farm"].get("boss_pt"),
+           _p_slot_b["farm"].get("boss_pt"))))
+
 print()
 if fails:
     print("FAIL:", fails)

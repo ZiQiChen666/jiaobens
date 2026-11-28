@@ -149,10 +149,12 @@ class CrossTab(QWidget):
         root.addWidget(self._build_steps("⑤ 回程路径（图1 → 图2）", "back_steps"))
         root.addWidget(self._build_params())
         root.addWidget(self._build_run())
+        root.addWidget(self._build_multi())
         root.addStretch(1)
 
         self._loading = False
         self._load_ui()
+        self._refresh_multi_windows()
 
     # ------------------------------------------------------------------
     # 界面
@@ -632,6 +634,144 @@ class CrossTab(QWidget):
         ), 10, 0, 1, 6)
         return box
 
+    def _build_multi(self) -> QWidget:
+        box = QGroupBox("多开（每行一个窗口，可各自选不同映射）")
+        g = QGridLayout(box)
+        self.multi_combos: list[QComboBox] = []
+        self.multi_map_combos: list[QComboBox] = []
+        self.multi_buttons: list[QPushButton] = []
+        self.multi_state: list[QLabel] = []
+        self.multi_threads: dict = {}
+        for i in range(4):
+            win = QComboBox()
+            win.setMinimumWidth(220)
+            mapc = QComboBox()
+            mapc.setMinimumWidth(200)
+            mapc.setToolTip("这个窗口用哪个映射（映射在 ④ 里新建/保存）")
+            btn = QPushButton("开始")
+            btn.setFixedWidth(72)
+            btn.clicked.connect(lambda _=False, idx=i: self._toggle_slot(idx))
+            state = QLabel("未运行")
+            state.setObjectName("muted")
+            g.addWidget(QLabel(f"窗口 {i + 1}"), i, 0)
+            g.addWidget(win, i, 1)
+            g.addWidget(QLabel("映射"), i, 2)
+            g.addWidget(mapc, i, 3)
+            g.addWidget(btn, i, 4)
+            g.addWidget(state, i, 5, 1, 3)
+            self.multi_combos.append(win)
+            self.multi_map_combos.append(mapc)
+            self.multi_buttons.append(btn)
+            self.multi_state.append(state)
+        row = QHBoxLayout()
+        btn_refresh = QPushButton("刷新窗口")
+        btn_refresh.clicked.connect(self._refresh_multi_windows)
+        btn_all = QPushButton("全部开始")
+        btn_all.clicked.connect(
+            lambda: [self._toggle_slot(i) for i in range(4)
+                     if self.multi_buttons[i].text() == "开始"])
+        btn_stop = QPushButton("全部停止")
+        btn_stop.clicked.connect(self._stop_all_multi)
+        row.addWidget(btn_refresh)
+        row.addWidget(btn_all)
+        row.addWidget(btn_stop)
+        row.addWidget(_hint(
+            "每行可独立选映射；同一套映射可给多个窗口用。"
+            "先保存好映射，再选窗口 → 开始"), 1)
+        g.addLayout(row, 4, 0, 1, 8)
+        return box
+
+    def _refresh_multi_windows(self) -> None:
+        try:
+            wins = df.list_windows("CreatureCurios")
+        except Exception as exc:
+            self._log(f"刷新窗口失败：{exc}")
+            return
+        wins = sorted(wins, key=lambda item: (item[1], item[0]))
+        for combo in self.multi_combos:
+            keep = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            for hwnd, title in wins:
+                combo.addItem(f"{title} [0x{int(hwnd):X}]", int(hwnd))
+            idx = combo.findData(keep) if keep else -1
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _refresh_multi_mappings(self) -> None:
+        combos = getattr(self, "multi_map_combos", None)
+        if not combos:
+            return
+        maps = self._mappings()
+        for combo in combos:
+            keep = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            if maps:
+                for i, item in enumerate(maps):
+                    combo.addItem(str(item.get("name") or f"映射{i + 1}"), i)
+            else:
+                combo.addItem("（用当前映射）", -1)
+            if keep is not None:
+                idx = combo.findData(keep)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _toggle_slot(self, slot: int) -> None:
+        thread = self.multi_threads.get(slot)
+        if thread is not None:
+            if thread.isRunning():
+                thread.stop()
+                self.multi_state[slot].setText("正在停止…")
+            else:
+                self.multi_threads.pop(slot, None)
+                self.multi_buttons[slot].setText("开始")
+                self.multi_state[slot].setText("未运行")
+            return
+        hwnd = self.multi_combos[slot].currentData()
+        if not hwnd:
+            QMessageBox.warning(self, "没有窗口",
+                                f"窗口 {slot + 1} 还没选游戏窗口。")
+            return
+        self._save_from_ui()
+        import json as _json
+        profile = _json.loads(_json.dumps(self.profile))
+        midx = self.multi_map_combos[slot].currentData()
+        maps = self._mappings()
+        if isinstance(midx, int) and 0 <= midx < len(maps):
+            dc.apply_mapping(profile, maps[midx].get("data") or {})
+            profile.setdefault("cross", {})["mapping_index"] = midx
+            dc.normalize(profile)
+        name = self.multi_map_combos[slot].currentText()
+        thread = CrossThread(int(hwnd), profile, None, dry=False,
+                             mode="run", parent=self)
+        thread.line.connect(
+            lambda text, i=slot: self._log(f"[窗口{i + 1}] {text}"))
+        thread.finished_ok.connect(
+            lambda ok, fail, i=slot: self._log(
+                f"窗口{i + 1} 结束：成功 {ok} / 失败 {fail}"))
+        thread.finished.connect(lambda i=slot: self._slot_finished(i))
+        self.multi_threads[slot] = thread
+        self.multi_buttons[slot].setText("停止")
+        self.multi_state[slot].setText("运行中…")
+        self._log(f"窗口{slot + 1} 开始（映射：{name}）")
+        thread.start()
+
+    def _stop_all_multi(self) -> None:
+        for slot, thread in list(self.multi_threads.items()):
+            thread.stop()
+            self.multi_state[slot].setText("正在停止…")
+
+    def _slot_finished(self, slot: int) -> None:
+        thread = self.multi_threads.pop(slot, None)
+        if thread is not None:
+            thread.deleteLater()
+        self.multi_buttons[slot].setText("开始")
+        self.multi_state[slot].setText("未运行")
+        self._log(f"窗口{slot + 1} 已结束")
+
     def _build_run(self) -> QWidget:
         box = QGroupBox("运行")
         v = QVBoxLayout(box)
@@ -863,6 +1003,7 @@ class CrossTab(QWidget):
                 idx = 0
             combo.setCurrentIndex(max(0, min(idx, len(maps) - 1)))
         combo.blockSignals(False)
+        self._refresh_multi_mappings()
 
     def _on_mapping_changed(self, index: int) -> None:
         if self._loading:
