@@ -989,6 +989,31 @@ class WinGame:
         except Exception:
             return True   # 查不到时不阻止点击
 
+    def _covering_root(self, x: int, y: int) -> int:
+        """屏幕点 (x,y) 上最上层那个窗口的根窗口句柄。"""
+        try:
+            under = int(win32gui.WindowFromPoint((int(x), int(y))) or 0)
+            if not under:
+                return 0
+            return int(win32gui.GetAncestor(under, win32con.GA_ROOT))
+        except Exception:
+            return 0
+
+    def _release_topmost_and_cover(self, topmost_set: bool, cover: int) -> None:
+        if cover:
+            try:
+                win32gui.ShowWindow(int(cover), win32con.SW_SHOW)
+            except Exception:
+                pass
+        if topmost_set:
+            try:
+                win32gui.SetWindowPos(
+                    self.hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0,
+                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                    | win32con.SWP_NOACTIVATE)
+            except Exception:
+                pass
+
     def ensure_foreground(self) -> bool:
         """把游戏窗口切到前台（不看输入模式）。
 
@@ -1070,6 +1095,8 @@ class WinGame:
         with _INPUT_LOCK:
             saved_cursor = None
             blocked = False
+            topmost_set = False
+            hidden_cover = 0
             if self.profile.get("block_input", True) and self._block_input_ok is not False:
                 blocked = block_user_input(True)
                 if self._block_input_ok is None:
@@ -1100,34 +1127,42 @@ class WinGame:
                 # 多开窗口经常互相重叠：如果目标点上压着的是别的游戏窗口，
                 # 这一下就不能点（会把别的窗口的角色点走）。
                 topmost_set = False
+                hidden_cover = 0
                 if not self._point_belongs_to_self(x, y):
                     self._activate_foreground()
                     self.sleep(0.12)
-                    if not self._point_belongs_to_self(x, y):
-                        # 临时把本窗口置顶再点，点完取消置顶；不依赖前台切换
+                if not self._point_belongs_to_self(x, y):
+                    # 临时把本窗口置顶再点，点完取消置顶
+                    try:
+                        win32gui.SetWindowPos(
+                            self.hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
+                            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                            | win32con.SWP_NOACTIVATE)
+                        topmost_set = True
+                        self.sleep(0.08)
+                    except Exception:
+                        topmost_set = False
+                if not self._point_belongs_to_self(x, y):
+                    # 最后手段：临时隐藏压在上面的“兄弟游戏窗口”，点完立刻恢复
+                    cover = self._covering_root(x, y)
+                    if cover and cover != self.hwnd:
                         try:
-                            win32gui.SetWindowPos(
-                                self.hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
-                                win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-                                | win32con.SWP_NOACTIVATE)
-                            topmost_set = True
-                            self.sleep(0.08)
+                            title = win32gui.GetWindowText(cover) or ""
                         except Exception:
-                            topmost_set = False
-                    if not self._point_belongs_to_self(x, y):
-                        self.last_error = "点击目标被其它窗口挡住"
-                        self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
-                                 "（多开窗口重叠）→ 跳过这次点击，避免点错窗口")
-                        if topmost_set:
+                            title = ""
+                        if "CreatureCurios" in title:
                             try:
-                                win32gui.SetWindowPos(
-                                    self.hwnd, win32con.HWND_NOTOPMOST,
-                                    0, 0, 0, 0,
-                                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-                                    | win32con.SWP_NOACTIVATE)
+                                win32gui.ShowWindow(cover, win32con.SW_HIDE)
+                                hidden_cover = cover
+                                self.sleep(0.10)
                             except Exception:
-                                pass
-                        return False
+                                hidden_cover = 0
+                if not self._point_belongs_to_self(x, y):
+                    self.last_error = "点击目标被其它窗口挡住"
+                    self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
+                             "（多开重叠，置顶/隐藏后仍不行）→ 跳过这次点击，避免点错窗口")
+                    self._release_topmost_and_cover(topmost_set, hidden_cover)
+                    return False
                 try:
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
@@ -1157,14 +1192,7 @@ class WinGame:
                         self._restore_saved_focus(quiet=True)
                     elif hybrid:
                         self.release_focus(quiet=True)
-                if topmost_set:
-                    try:
-                        win32gui.SetWindowPos(
-                            self.hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0,
-                            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-                            | win32con.SWP_NOACTIVATE)
-                    except Exception:
-                        pass
+                self._release_topmost_and_cover(topmost_set, hidden_cover)
                 if blocked:
                     block_user_input(False)
 
@@ -2103,15 +2131,18 @@ class DungeonRunner:
         self.ensure_mount()
         self.log(f"点「{desc}」({float(point[0]):.3f}, {float(point[1]):.3f})"
                  f" → 边走边看（最多 {wait:.0f}s）")
-        self.open_map()
-        # 记一张「地图开着」的截图：点完点位后如果地图已经自动关了，
-        # 就不需要再按 ESC（否则 ESC 会打开设置菜单）。
-        map_ref = self.grab()
-        if not self._click_map_point(point, map_ref):
-            self.log(f"点击「{desc}」失败")
-            return False
-        self.release_focus()
-        self.after_map_click(reference=map_ref)
+        # 整段「切前台 → 开地图 → 点地图」拿住输入锁：多开时别的窗口
+        # 不能在这中间把前台/光标抢走，避免地图开了但点没落到本窗口。
+        with _INPUT_LOCK:
+            self.open_map()
+            # 记一张「地图开着」的截图：点完点位后如果地图已经自动关了，
+            # 就不需要再按 ESC（否则 ESC 会打开设置菜单）。
+            map_ref = self.grab()
+            if not self._click_map_point(point, map_ref):
+                self.log(f"点击「{desc}」失败")
+                return False
+            self.release_focus()
+            self.after_map_click(reference=map_ref)
 
         watch = watch_spec if (watch_spec or {}).get("roi") else arrived_spec
         name = watch_desc or (f"{desc}到达标记" if watch is arrived_spec else f"{desc}目标")

@@ -483,16 +483,19 @@ class CrossRunner(df.DungeonRunner):
                 self.log(f"{desc} 第 {i}/{total} 步：点地图点 "
                          f"({float(pt[0]):.3f}, {float(pt[1]):.3f}) → 等 {wait:.0f}s")
                 open_map = bool(st.get("open_map", True))
-                map_ref = None
-                if open_map:
-                    self.open_map()
-                    map_ref = self.grab()
-                if not self._click_map_point(pt, map_ref):
-                    self.log(f"{desc} 第 {i} 步：点击失败")
-                    return False
-                self.release_focus()
-                if open_map and bool(st.get("close_map", True)):
-                    self.close_map(reference=map_ref)
+                # 整段「切前台 → 开地图 → 点地图」拿住输入锁：多开时别的窗口
+                # 不能在这中间把前台/光标抢走，避免地图开了但点没落到本窗口。
+                with df._INPUT_LOCK:
+                    map_ref = None
+                    if open_map:
+                        self.open_map()
+                        map_ref = self.grab()
+                    if not self._click_map_point(pt, map_ref):
+                        self.log(f"{desc} 第 {i} 步：点击失败")
+                        return False
+                    self.release_focus()
+                    if open_map and bool(st.get("close_map", True)):
+                        self.close_map(reference=map_ref)
             elif typ == "key":
                 key = str(st.get("key") or "").strip()
                 if not key:
