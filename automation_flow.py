@@ -11,7 +11,7 @@
      点「打开锻造页面」→ 等「锻造页面识别区域」认出来 → 点「打造分页」
      → 点「选择材料」→ 点「选择装备」→ 点「+号」N 次 → 点「打造」N 次
 
-  ② 宠物存取
+  ② 宠物存取（简单模式/一键开启只用这一步）
      按 S 打开宠物界面 → 等「宠物界面识别区域」认出来
      → 循环 N 次：点「一键放入」→ OCR 等「充能完毕」→ 点「一键取出」
      → 按 ESC 返回
@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import time
 from typing import Callable, Optional
 
 import numpy as np
@@ -106,6 +107,11 @@ DEFAULTS = {
         "step_gap": 2.0,       # ①②两步之间
         "retry": 3,
     },
+    # 简单模式：只做「宠物充能取出」（不做 ① 锻造），配合一键开启/关闭
+    "simple": {
+        "enabled": False,      # 简单模式（跳过 ① 锻造）
+        "forever": True,       # 一直循环充能，直到点「一键关闭」
+    },
     "input": {
         "allow_grab": False,   # 不勾=纯后台，不抢鼠标
         "input_mode": "hybrid",
@@ -133,23 +139,10 @@ def merge_config(over: Optional[dict]) -> dict:
     return base
 
 
-def missing_items(cfg: dict) -> list[str]:
-    """开跑前检查：缺什么直接列出来，别跑到一半才报错。"""
-    forge = cfg.get("forge") or {}
+def _pet_missing(cfg: dict) -> list[str]:
+    """② 宠物存取需要的标定（简单模式只要这些）。"""
     pet = cfg.get("pet") or {}
     missing = []
-    if not (forge.get("window") or {}).get("roi"):
-        missing.append("① 锻造页面识别区域")
-    for key, name in (
-        ("open_pt", "打开锻造页面"),
-        ("tab_pt", "打造分页"),
-        ("mat_pt", "选择材料"),
-        ("equip_pt", "选择装备"),
-        ("plus_pt", "+号"),
-        ("craft_pt", "打造按钮"),
-    ):
-        if not forge.get(key):
-            missing.append(f"① 点位「{name}」")
     if not (pet.get("window") or {}).get("roi"):
         missing.append("② 宠物界面识别区域")
     if str(pet.get("takeout_mode") or "auto").lower() == "timer":
@@ -170,6 +163,34 @@ def missing_items(cfg: dict) -> list[str]:
     for key, name in (("in_pt", "一键放入"), ("out_pt", "一键取出")):
         if not pet.get(key):
             missing.append(f"② 点位「{name}」")
+    return missing
+
+
+def missing_items(cfg: dict, simple: Optional[bool] = None) -> list[str]:
+    """开跑前检查：缺什么直接列出来，别跑到一半才报错。
+
+    simple=True（简单模式）只检查 ② 宠物存取，不要求标定 ① 锻造。
+    simple=None 时看配置里的 simple.enabled。
+    """
+    cfg = merge_config(cfg)
+    if simple is None:
+        simple = bool((cfg.get("simple") or {}).get("enabled", False))
+    missing: list[str] = []
+    if not simple:
+        forge = cfg.get("forge") or {}
+        if not (forge.get("window") or {}).get("roi"):
+            missing.append("① 锻造页面识别区域")
+        for key, name in (
+            ("open_pt", "打开锻造页面"),
+            ("tab_pt", "打造分页"),
+            ("mat_pt", "选择材料"),
+            ("equip_pt", "选择装备"),
+            ("plus_pt", "+号"),
+            ("craft_pt", "打造按钮"),
+        ):
+            if not forge.get(key):
+                missing.append(f"① 点位「{name}」")
+    missing.extend(_pet_missing(cfg))
     return missing
 
 
@@ -480,6 +501,11 @@ class AutomationRunner:
         self.dry = bool(dry)
         self.last_frame = None
         self._keep_logged = False
+        self._panel_open = False       # 宠物界面现在是开着还是关着
+        self._simple_mode = bool(
+            (self.cfg.get("simple") or {}).get("enabled", False))
+        self._simple_forever = bool(
+            (self.cfg.get("simple") or {}).get("forever", True))
         self.game = df.WinGame(
             int(hwnd), self._win_profile(), log=log, dry=dry,
             stop_event=self.stop_event, prefix=prefix,
@@ -844,9 +870,15 @@ class AutomationRunner:
                 self.say(f"挂机中…还差 {max(0.0, limit - elapse):.0f}s 取出")
         return False
 
-    def step_pet(self) -> bool:
+    def step_pet(self, forever: bool = False) -> bool:
+        """宠物存取：放入 → 等充能（识别/定时）→ 取出。
+
+        forever=True：一直循环，直到停止（简单模式/一键开启用）；
+                      期间一直原地挂机（平A/技能/拾取/喝药）。
+        """
         pet = self.group("pet")
-        self.say("=== ② 宠物存取（存装备进宠物 → 充能 → 取出）===")
+        self.say("=== ② 宠物存取（存装备进宠物 → 充能 → 取出）==="
+                 + ("　[简单模式：只做这一步]" if forever else ""))
         ui_wait = self.num("time", "ui_wait", 1.0)
         pet_timeout = self.num("time", "pet_timeout", 8.0)
         charge_timeout = self.num("time", "charge_timeout", 30.0)
@@ -858,6 +890,7 @@ class AutomationRunner:
             return False
         if self.anchor_visible(pet.get("window")):
             self.say("宠物界面已经开着，跳过按「" + key + "」（再按一下会关掉）")
+            self._panel_open = True
         else:
             self.say(f"按「{key}」打开宠物界面"
                      + ("（先把游戏切到前台，开界面类的键后台容易收不到）"
@@ -870,49 +903,135 @@ class AutomationRunner:
                          "如果宠物面板其实开着、只是相似度不够，就重新框一小块固定的"
                          "（标题/按钮文字），别框会动的内容")
                 return False
+            self._panel_open = True
 
         rounds = max(0, int(pet.get("rounds", 8) or 0))
+        if forever:
+            rounds = 0                  # 0 = 一直循环
         close_while = bool(pet.get("close_while_charging", False))
         esc_while = max(1, int(pet.get("esc_while_charging", 1) or 1))
         if close_while:
             self.say("等充能时先按 ESC 关掉宠物界面（否则打不了怪），"
                      f"充能好了再按「{key}」重新打开取出")
-        self.say(f"开始往返 {rounds} 次（放入 → 等充能 → 取出）")
-        for i in range(rounds):
-            if self._stopping():
-                return False
-            self.say(f"—— 第 {i + 1}/{rounds} 次 ——")
+        self.say("开始往返：一直循环（点「一键关闭」才停）" if forever
+                 else f"开始往返 {rounds} 次（放入 → 等充能 → 取出）")
+        i = 0
+        while not self._stopping():
+            i += 1
+            if rounds and i > rounds:
+                break
+            self.say(f"—— 第 {i} 次"
+                     + (f"/{rounds}" if rounds else "") + " ——")
+            # 宠物界面可能自己关了（或上一轮没开）：不在了就重新打开
+            if not close_while and not self.anchor_visible(pet.get("window")):
+                self.say("宠物界面不在了 → 重新按「" + key + "」打开")
+                self.press(key, "打开宠物界面", activate=True)
+                self.sleep(ui_wait)
+                self.wait_anchor(pet.get("window"), pet_timeout, "宠物界面")
+                self._panel_open = True
             self.click(pet.get("in_pt"), "一键放入")
             self.sleep(round_gap)
             if close_while:
                 for _ in range(esc_while):
                     self.press("esc", "关宠物界面")
+                self._panel_open = False
                 self.sleep(ui_wait)
             charged = self.wait_charge(charge_timeout, poll)
+            if self._stopping():
+                break
             if close_while:
                 self.press(key, "重新打开宠物界面", activate=True)
                 self.sleep(ui_wait)
                 self.wait_anchor(pet.get("window"), pet_timeout, "宠物界面")
-            if not charged and not self._stopping():
-                self.say(f"第 {i + 1} 次没等到充能完毕，继续下一次")
+                self._panel_open = True
+            if not charged:
+                self.say(f"第 {i} 次没等到充能完毕，继续下一次")
             self.click(pet.get("out_pt"), "一键取出")
             self.sleep(round_gap)
 
-        esc_times = max(0, int(pet.get("esc_times", 1) or 0))
-        if esc_times:
-            self.say(f"按 ESC {esc_times} 次返回")
-        for _ in range(esc_times):
-            if self._stopping():
-                return False
-            self.press("esc", "返回")
-            self.sleep(0.5)
-        self.say("② 宠物存取完成")
+        if not forever:
+            esc_times = max(0, int(pet.get("esc_times", 1) or 0))
+            if esc_times:
+                self.say(f"按 ESC {esc_times} 次返回")
+            for _ in range(esc_times):
+                if self._stopping():
+                    return False
+                self.press("esc", "返回")
+                self.sleep(0.5)
+                self._panel_open = False
+            self.say("② 宠物存取完成")
+            return True
+        # 简单模式/一直循环：用户点「一键关闭」停 = 正常结束
+        self.say("已停止（挂机 + 宠物充能都停了）")
         return True
 
     # ------------------------------------------------------------------
     # 总流程
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 总流程
+    # ------------------------------------------------------------------
+    def keeper_desc(self) -> str:
+        keeper = _AfkKeeper(self.game, self.group("farm"), self.log)
+        return keeper.describe()
+
+    def cleanup_on_stop(self) -> None:
+        """线程停下时收尾：宠物界面还开着就按「开宠物键」关掉。
+
+        用 time.sleep（不用 self.sleep）：停止事件已经置位时 game.sleep 会
+        立刻返回，按键和验证会抢在一起。
+        """
+        if self.dry or not self._panel_open:
+            return
+        pet = self.group("pet")
+        key = str(pet.get("open_key") or "s").strip() or "s"
+        try:
+            self.say("停止：把宠物界面关掉（再按一次「" + key + "」）")
+            self.press(key, "关闭宠物界面")
+            time.sleep(0.6)
+            if self.anchor_visible(pet.get("window")):
+                self.press(key, "关闭宠物界面")
+                time.sleep(0.4)
+        except Exception:
+            pass
+        finally:
+            self._panel_open = False
+
+    def run_simple(self) -> bool:
+        """简单模式：原地挂机 + 宠物充能取出（不做 ① 锻造）。"""
+        missing = missing_items(self.cfg, simple=True)
+        if missing:
+            self.say("简单模式还缺这些标定，先补上再跑：")
+            for item in missing:
+                self.say("  · " + item)
+            return False
+        if not self.game.alive():
+            self.say("游戏窗口不在（先绑定窗口）")
+            return False
+        pet = self.group("pet")
+        takeout = self.takeout_mode()
+        how = ("定时到点取出（每 %.0f 秒）"
+               % self.num("pet", "timer_seconds", 60.0)
+               if takeout == "timer" else "识别到充能成功就取出")
+        self.say("=== 简单模式：原地挂机 + 宠物充能取出（不做锻造）===")
+        self.say("取出方式：" + how
+                 + "（在「② 宠物存取 → 取出方式」里改）")
+        self.say(self.keeper_desc())
+        if not bool(pet.get("close_while_charging", False)):
+            self.say("提示：如果宠物面板挡着打不了怪，勾上"
+                     "「等充能时先按 ESC 关掉宠物界面」")
+        if self._simple_forever:
+            self.say("一直循环，点「一键关闭」（或 F9）才停")
+        else:
+            self.say(f"按「往返次数」跑 {int(pet.get('rounds', 8) or 0)} 轮")
+        started = self.game.now()
+        ok = self.step_pet(forever=self._simple_forever)
+        self.say(f"简单模式结束（{self.game.now() - started:.0f}s）")
+        return ok
+
     def run(self) -> bool:
+        if self._simple_mode:
+            return self.run_simple()
         missing = missing_items(self.cfg)
         if missing:
             self.say("还缺这些标定，先补上再跑：")

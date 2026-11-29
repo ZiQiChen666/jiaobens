@@ -262,6 +262,34 @@ if cross_tab is not None:
     check_widgets_are_saved("dungeon_cross_ui.py", "CrossTab",
                             allowed={"spin_farm_travel"})
 
+# ---- 自动化合：简单模式 / 一键开启关闭 ------------------------------
+auto_tab = getattr(w, "automation_tab", None)
+check("自动化合页存在", auto_tab is not None)
+if auto_tab is not None:
+    w.tabs.setCurrentWidget(auto_tab)
+    for _ in range(8):
+        qa.processEvents()
+    check("自动化合：有一键开启 / 一键关闭按钮",
+          hasattr(auto_tab, "btn_one_start")
+          and hasattr(auto_tab, "btn_one_stop"))
+    check("自动化合：简单模式勾选框存在",
+          hasattr(auto_tab, "chk_simple")
+          and hasattr(auto_tab, "chk_simple_forever"))
+    check("自动化合：一键关闭默认不可点（没在跑）",
+          auto_tab.btn_one_stop.isEnabled() is False)
+    # 勾上简单模式 → 锻造分组藏起来；取消 → 又出来
+    auto_tab.chk_simple.setChecked(True)
+    qa.processEvents()
+    hidden = not auto_tab.box_forge.isVisible()
+    auto_tab.chk_simple.setChecked(False)
+    qa.processEvents()
+    shown = auto_tab.box_forge.isVisible()
+    check("自动化合：简单模式会隐藏「① 锻造」，取消后恢复",
+          hidden and shown, f"hidden={hidden} shown={shown}")
+    check("自动化合：简单模式写进了配置",
+          bool((auto_tab.settings.get("simple") or {}).get("enabled")) is False)
+
+
 
 
 # 向导每页也扫一遍

@@ -220,6 +220,7 @@ class AutomationThread(QThread):
                 self.line.emit("已停止")
                 self.done.emit(False)
                 return
+        runner = None
         try:
             runner = af.AutomationRunner(
                 self.hwnd, self.cfg, log=self.line.emit,
@@ -229,13 +230,23 @@ class AutomationThread(QThread):
         except Exception as exc:  # pragma: no cover
             self.line.emit(f"[错误] {type(exc).__name__}: {exc}")
             ok = False
+        finally:
+            if runner is not None:
+                try:
+                    runner.cleanup_on_stop()
+                except Exception:
+                    pass
         if self._stop.is_set():
             self.line.emit("已停止")
         self.done.emit(ok)
 
 
 class AutomationTab(QWidget):
-    """「自动化合」页：① 锻造 → ② 宠物存取。"""
+    """「自动化合」页：① 锻造 → ② 宠物存取。
+
+    顶部还有「一键模式」：只做 ② 宠物充能取出（识别/定时）+ 原地挂机，
+    一键开启/关闭，多开时对所有已选窗口一起生效。
+    """
 
     hotkey_start = Signal()
     hotkey_stop = Signal()
@@ -269,7 +280,9 @@ class AutomationTab(QWidget):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
         root.addWidget(self._build_header())
-        root.addWidget(self._build_forge())
+        root.addWidget(self._build_simple())
+        self.box_forge = self._build_forge()
+        root.addWidget(self.box_forge)
         root.addWidget(self._build_pet())
         root.addWidget(self._build_farm())
         root.addWidget(self._build_time())
@@ -295,6 +308,102 @@ class AutomationTab(QWidget):
         row.addWidget(self.lbl_window, 1)
         row.addWidget(btn)
         return box
+
+    # ------------------------------------------------------------------
+    # 一键模式（简单模式：只做宠物充能 + 原地挂机）
+    # ------------------------------------------------------------------
+    def _build_simple(self) -> QWidget:
+        box = QGroupBox("一键模式：原地挂机 + 宠物充能取出（不做锻造）")
+        v = QVBoxLayout(box)
+
+        row = QHBoxLayout()
+        self.btn_one_start = QPushButton("▶ 一键开启（挂机 + 宠物充能）")
+        self.btn_one_start.setObjectName("primary")
+        self.btn_one_start.setMinimumHeight(42)
+        self.btn_one_start.setToolTip(
+            "对「多开」里所有已选窗口同时开始：原地平A/技能/拾取/喝药 + "
+            "按「取出方式」自动或定时取出充能装备。" + chr(10) +
+            "一个窗口都没选时，只跑「单开挂机」页绑定的那个窗口。")
+        self.btn_one_start.clicked.connect(self._one_click_start)
+        self.btn_one_stop = QPushButton("⏹ 一键关闭（全部窗口）")
+        self.btn_one_stop.setMinimumHeight(42)
+        self.btn_one_stop.setEnabled(False)
+        self.btn_one_stop.setToolTip(
+            "停止所有窗口的挂机和宠物充能取出；宠物界面还开着会自动按开界面键关掉。")
+        self.btn_one_stop.clicked.connect(self._one_click_stop)
+        row.addWidget(self.btn_one_start, 2)
+        row.addWidget(self.btn_one_stop, 1)
+        v.addLayout(row)
+
+        row2 = QHBoxLayout()
+        self.chk_simple = QCheckBox("简单模式：跳过 ① 锻造，只做 ② 宠物存取")
+        self.chk_simple.setChecked(False)
+        self.chk_simple.setToolTip(
+            "勾上后「开始 / F8」也只跑宠物充能；不需要标定锻造那一堆点位。")
+        self.chk_simple.toggled.connect(self._on_simple_toggled)
+        self.chk_simple_forever = QCheckBox("一直循环（点「一键关闭」才停）")
+        self.chk_simple_forever.setChecked(True)
+        self.chk_simple_forever.setToolTip(
+            "不勾就按「② 宠物存取」里的「往返次数」跑完自动停。")
+        self.chk_simple_forever.toggled.connect(
+            lambda v: self._set_value("simple", "forever", bool(v)))
+        row2.addWidget(self.chk_simple)
+        row2.addWidget(self.chk_simple_forever)
+        row2.addStretch(1)
+        v.addLayout(row2)
+
+        v.addWidget(_hint(
+            "一键开启 = 原地挂机 + 宠物充能取出（「识别到充能成功就取出」或"
+            "「定时到点取出」，按 ② 里的「取出方式」来）。" + chr(10) +
+            "一键关闭 = 挂机停 + 充能取出停（F8 / F9 也是一样的效果）。" + chr(10) +
+            "多开：先在上面「多开」里选好窗口，一键开启会把它们一起开起来。"))
+        return box
+
+    def _on_simple_toggled(self, on: bool) -> None:
+        self._set_value("simple", "enabled", bool(on))
+        self._apply_simple_visibility()
+
+    def _apply_simple_visibility(self) -> None:
+        """简单模式下把「① 锻造」藏掉，并说明「往返次数」会不会生效。"""
+        chk_simple = getattr(self, "chk_simple", None)
+        simple = bool(chk_simple is not None and chk_simple.isChecked())
+        box = getattr(self, "box_forge", None)
+        if box is not None:
+            box.setVisible(not simple)
+        chk_forever = getattr(self, "chk_simple_forever", None)
+        if chk_forever is not None:
+            chk_forever.setEnabled(simple)
+        forever = bool(chk_forever is not None and chk_forever.isChecked())
+        spin = getattr(self, "spin_rounds", None)
+        if spin is not None:
+            spin.setEnabled(not (simple and forever))
+
+    def _one_click_start(self) -> None:
+        if self._any_running():
+            self._log("已经在运行了（先点「一键关闭」/ F9）")
+            return
+        self.chk_simple.setChecked(True)
+        self.settings.setdefault("simple", {})["enabled"] = True
+        self._apply_simple_visibility()
+        self._save_now()
+        self._log("一键开启：原地挂机 + 宠物充能取出"
+                  + ("（一直循环）" if self.chk_simple_forever.isChecked()
+                     else "（按往返次数）"))
+        self._start_all(dry=False)
+
+    def _one_click_stop(self) -> None:
+        if not self._any_running():
+            self._log("一键关闭：现在没有在跑的窗口")
+            return
+        self._log("一键关闭：停止挂机 + 停止宠物充能取出")
+        self._stop_all()
+
+    def _refresh_one_click_state(self) -> None:
+        running = self._any_running()
+        if hasattr(self, "btn_one_start"):
+            self.btn_one_start.setEnabled(not running)
+        if hasattr(self, "btn_one_stop"):
+            self.btn_one_stop.setEnabled(running)
 
     # ------------------------------------------------------------------
     # ① 锻造
@@ -1253,7 +1362,8 @@ class AutomationTab(QWidget):
         return any(thread.isRunning() for thread in self.threads.values())
 
     def _check_ready(self) -> bool:
-        missing = af.missing_items(self.settings)
+        simple = bool((self.settings.get("simple") or {}).get("enabled"))
+        missing = af.missing_items(self.settings, simple=simple)
         if missing:
             QMessageBox.warning(
                 self, "还没标定完",
@@ -1311,6 +1421,7 @@ class AutomationTab(QWidget):
             self.lbl_state.setText(
                 ("运行中…（试跑，不按键）" if dry else "运行中…")
                 if running else "未运行")
+        self._refresh_one_click_state()
 
     def _toggle_slot(self, slot: int) -> None:
         thread = self.threads.get(slot)
@@ -1521,6 +1632,12 @@ class AutomationTab(QWidget):
                 default = af.DEFAULTS.get(group, {}).get(key, 1.0)
                 spin.setValue(float((self.settings.get(group) or {})
                                     .get(key, default)))
+
+            plan = self.settings.get("simple") or {}
+            self.chk_simple.setChecked(bool(plan.get("enabled", False)))
+            self.chk_simple_forever.setChecked(
+                bool(plan.get("forever", True)))
+            self._apply_simple_visibility()
 
             mode = str(inp.get("input_mode") or "hybrid")
             index = self.combo_input_mode.findData(mode)
