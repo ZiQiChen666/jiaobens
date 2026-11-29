@@ -30,6 +30,7 @@ from typing import Callable, Optional
 import numpy as np
 
 import creature_curios_keyer as app
+import flow_log
 import dungeon_flow as df
 
 try:
@@ -502,6 +503,8 @@ class AutomationRunner:
         self.last_frame = None
         self._keep_logged = False
         self._panel_open = False       # 宠物界面现在是开着还是关着
+        self.trace = None
+        self._fail_reason = ""
         self._simple_mode = bool(
             (self.cfg.get("simple") or {}).get("enabled", False))
         self._simple_forever = bool(
@@ -541,6 +544,28 @@ class AutomationRunner:
 
     def say(self, text: str) -> None:
         self.log(f"{self.prefix}{text}" if self.prefix else text)
+
+    def _new_trace(self, title: str = "") -> None:
+        try:
+            hwnd = int(getattr(self.game, "hwnd", 0) or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd <= 0:
+            self.trace = None
+            return
+        try:
+            self.trace = flow_log.StepLog(
+                "自动化", hwnd, log=lambda t: self.say(t), title=title)
+        except Exception:
+            self.trace = None
+
+    def _summary(self, ok: bool, reason: str = "") -> None:
+        if self.trace is None:
+            return
+        try:
+            self.trace.summary(bool(ok), "" if ok else str(reason or ""))
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 画面 / 识别
@@ -686,6 +711,9 @@ class AutomationRunner:
     def step_forge(self) -> bool:
         forge = self.group("forge")
         self.say("=== ① 锻造 ===")
+        st = (self.trace.start("锻造", 字号次数=forge.get("plus_times"),
+                               打造次数=forge.get("craft_times"))
+              if self.trace is not None else None)
         retry = max(1, int(self.num("time", "retry", 3)))
         timeout = self.num("time", "open_timeout", 10.0)
         ui_wait = self.num("time", "ui_wait", 1.0)
@@ -712,6 +740,8 @@ class AutomationRunner:
                 break
             self.sleep(0.5)
         if not opened:
+            if st is not None:
+                st.fail("锻造页面一直没认出来")
             self.say("锻造页面一直没认出来：点「看一眼当前判定」看看最像多少；"
                      "「锻造页面识别区域」建议只框一小块固定的（标题/边框），"
                      "别框会动的内容（角色、物品列表）")
@@ -748,6 +778,8 @@ class AutomationRunner:
             self.sleep(craft_gap)
 
         self.say("① 锻造完成")
+        if st is not None:
+            st.ok()
         return True
 
     # ------------------------------------------------------------------
@@ -800,6 +832,9 @@ class AutomationRunner:
           · timer ：固定等 timer_seconds 秒，到点直接返回 True。
         试跑（dry）不真等：打几秒怪、把判定依据打出来就继续。
         """
+        st = (self.trace.start("等充能", 方式=self.takeout_mode(),
+                               上限=round(timeout, 0))
+              if self.trace is not None else None)
         keeper = _AfkKeeper(self.game, self.group("farm"), self.log)
         keeper.start()
         if keeper.enabled and not self._keep_logged:
@@ -808,7 +843,10 @@ class AutomationRunner:
 
         dry_wait = max(1.0, self.num("time", "dry_wait", 5.0))
         if self.takeout_mode() == "timer":
-            return self._wait_timer(keeper, dry_wait, poll)
+            ok_t = self._wait_timer(keeper, dry_wait, poll)
+            if st is not None:
+                (st.ok(方式="定时") if ok_t else st.fail("定时等待被中断"))
+            return ok_t
 
         # ---------- 识别模式 ----------
         # 1) 等上一轮的「充能完毕」消失，最多 5 秒（试跑跳过，不耽误时间）
@@ -832,11 +870,15 @@ class AutomationRunner:
                 self.say(f"识别到充能成功（{elapse:.1f}s）")
                 if self.dry:
                     self.say("（试跑）做过一次判定：" + keeper.summary())
+                if st is not None:
+                    st.ok(方式="识别", 秒=round(elapse, 0))
                 return True
             if self.dry and elapse >= dry_wait:
                 self.say(f"（试跑）打怪 {elapse:.0f}s，当前判定："
                          + self.charge_state_text())
                 self.say("（试跑）不真等充能，直接进下一步：" + keeper.summary())
+                if st is not None:
+                    st.ok(方式="识别（试跑）", 秒=round(elapse, 0))
                 return True
             if elapse - last_log >= 5.0:
                 last_log = elapse
@@ -846,6 +888,10 @@ class AutomationRunner:
                 break
         if not self._stopping():
             self.say(f"等充能成功超时（{timeout:.0f}s）：{self.charge_state_text()}")
+            if st is not None:
+                st.fail(f"等充能超时（{timeout:.0f}s）")
+        elif st is not None:
+            st.fail("已停止")
         return False
 
     def _wait_timer(self, keeper, dry_wait: float, poll: float) -> bool:
@@ -879,6 +925,9 @@ class AutomationRunner:
         pet = self.group("pet")
         self.say("=== ② 宠物存取（存装备进宠物 → 充能 → 取出）==="
                  + ("　[简单模式：只做这一步]" if forever else ""))
+        st = (self.trace.start("宠物存取", 取出方式=self.takeout_mode(),
+                               一直循环=bool(forever))
+              if self.trace is not None else None)
         ui_wait = self.num("time", "ui_wait", 1.0)
         pet_timeout = self.num("time", "pet_timeout", 8.0)
         charge_timeout = self.num("time", "charge_timeout", 30.0)
@@ -899,6 +948,8 @@ class AutomationRunner:
             self.press(key, "打开宠物界面", activate=True)
             self.sleep(ui_wait)
             if not self.wait_anchor(pet.get("window"), pet_timeout, "宠物界面"):
+                if st is not None:
+                    st.fail("宠物界面没认出来")
                 self.say("宠物界面没认出来：先点「看一眼当前判定」看看相似度；"
                          "如果宠物面板其实开着、只是相似度不够，就重新框一小块固定的"
                          "（标题/按钮文字），别框会动的内容")
@@ -949,6 +1000,8 @@ class AutomationRunner:
             self.click(pet.get("out_pt"), "一键取出")
             self.sleep(round_gap)
 
+        if st is not None:
+            st.ok(轮次=i)
         if not forever:
             esc_times = max(0, int(pet.get("esc_times", 1) or 0))
             if esc_times:
@@ -999,14 +1052,17 @@ class AutomationRunner:
 
     def run_simple(self) -> bool:
         """简单模式：原地挂机 + 宠物充能取出（不做 ① 锻造）。"""
+        self._new_trace("简单模式")
         missing = missing_items(self.cfg, simple=True)
         if missing:
             self.say("简单模式还缺这些标定，先补上再跑：")
             for item in missing:
                 self.say("  · " + item)
+            self._summary(False, "缺标定：" + "、".join(missing))
             return False
         if not self.game.alive():
             self.say("游戏窗口不在（先绑定窗口）")
+            self._summary(False, "游戏窗口不在")
             return False
         pet = self.group("pet")
         takeout = self.takeout_mode()
@@ -1027,29 +1083,36 @@ class AutomationRunner:
         started = self.game.now()
         ok = self.step_pet(forever=self._simple_forever)
         self.say(f"简单模式结束（{self.game.now() - started:.0f}s）")
+        self._summary(bool(ok), "" if ok else "宠物充能流程失败")
         return ok
 
     def run(self) -> bool:
         if self._simple_mode:
             return self.run_simple()
+        self._new_trace("完整流程")
         missing = missing_items(self.cfg)
         if missing:
             self.say("还缺这些标定，先补上再跑：")
             for item in missing:
                 self.say("  · " + item)
+            self._summary(False, "缺标定：" + "、".join(missing))
             return False
         if not self.game.alive():
             self.say("游戏窗口不在（先绑定窗口）")
+            self._summary(False, "游戏窗口不在")
             return False
         self.say("开始自动化合：① 锻造 → ② 宠物存取"
                  + ("（试跑，不发按键）" if self.dry else ""))
         started = self.game.now()
         if not self.step_forge():
             self.say("① 锻造没跑完，停在这里")
+            self._summary(False, "① 锻造失败")
             return False
         self.sleep(self.num("time", "step_gap", 2.0))
         if not self.step_pet():
             self.say("② 宠物存取没跑完")
+            self._summary(False, "② 宠物存取失败")
             return False
         self.say(f"全部完成（{self.game.now() - started:.1f}s）")
+        self._summary(True, "")
         return True

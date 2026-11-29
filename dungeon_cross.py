@@ -391,6 +391,9 @@ class CrossRunner(df.DungeonRunner):
             idx = 0
         return points[max(0, min(idx, len(points) - 1))]
 
+    def kind_name(self) -> str:
+        return "跨图"
+
     def open_map_key(self) -> str:
         """跨图用自己的开图键（cross.map_key）。"""
         return self.map_key()
@@ -448,6 +451,9 @@ class CrossRunner(df.DungeonRunner):
                 wait = max(0.0, float(st.get("wait", 0.0) or 0.0))
             except (TypeError, ValueError):
                 wait = 0.0
+            sst = (self.trace.start("跨图步骤", 路径=desc, 序=f"{i}/{total}",
+                                    类型=typ, 等待=round(wait, 1))
+                   if self.trace is not None else None)
             if typ == "click":
                 pt = st.get("pt")
                 if not pt:
@@ -464,10 +470,14 @@ class CrossRunner(df.DungeonRunner):
                         if not self.open_map():
                             self.log(f"{desc} 第 {i} 步：开地图失败（没抢到前台）"
                                      " → 这次不点，避免走偏")
+                            if sst is not None:
+                                sst.fail("开图失败（没抢到前台）")
                             return False
                         map_ref = self._last_map_frame
                     if not self._click_map_point(pt, map_ref):
                         self.log(f"{desc} 第 {i} 步：点击失败")
+                        if sst is not None:
+                            sst.fail("点击失败", **self.last_click_info)
                         return False
                     self.release_focus()
                     if open_map and bool(st.get("close_map", True)):
@@ -483,16 +493,24 @@ class CrossRunner(df.DungeonRunner):
                 self.log(f"{desc} 第 {i}/{total} 步：进入副本")
                 if not self.enter_dungeon():
                     self.log(f"{desc} 第 {i} 步：进入副本失败")
+                    if sst is not None:
+                        sst.fail("进入副本失败")
                     return False
             elif typ == "exit":
                 self.log(f"{desc} 第 {i}/{total} 步：退出副本")
                 if not self.exit_dungeon():
                     self.log(f"{desc} 第 {i} 步：退出副本失败")
+                    if sst is not None:
+                        sst.fail("退出副本失败")
                     return False
             else:
+                if sst is not None:
+                    sst.fail("未知步骤类型，跳过")
                 continue
             if wait > 0:
                 self.game.sleep(wait)
+            if sst is not None:
+                sst.ok()
         return True
 
     # ---- 鼠标宏（去程 / 回程）----
@@ -526,6 +544,9 @@ class CrossRunner(df.DungeonRunner):
         self.log(f"—— {desc}：{len(events)} 个动作"
                  f"（{clicks} 次点击 / {keys} 个按键，速度 {speed * 100:.0f}%，"
                  "真实鼠标）——")
+        st_m = (self.trace.start(desc, 动作=len(events), 点击=clicks,
+                                 按键=keys, 速度=round(speed, 2))
+                if self.trace is not None else None)
         prev_force = getattr(self.game, "force_grab", False)
         try:
             self.game.force_grab = True
@@ -571,6 +592,8 @@ class CrossRunner(df.DungeonRunner):
         self.release_focus()
         self.restore_user_foreground()
         self.log(f"{desc}回放完成")
+        if st_m is not None:
+            st_m.ok()
         return True
 
     def run_forward_path(self) -> bool:
@@ -791,7 +814,11 @@ class CrossRunner(df.DungeonRunner):
 
     # ---- 一轮 ----
     def run_round(self, seconds: Optional[float] = None) -> bool:  # noqa: D401
+        self._round_no += 1
+        self._fail_reason = ""
+        self._new_trace()
         self.log("=== 开始一轮：图2挂机 → 图1打BOSS → 回图2 ===")
+        self.log("[环境] " + self.env_banner())
         pin = getattr(self.game, "pin_user_foreground", None)
         if callable(pin):
             try:
@@ -799,10 +826,14 @@ class CrossRunner(df.DungeonRunner):
             except Exception:
                 pass
         if not self.farm_loop(already_there=self._at_farm):
+            self._round_summary(False, "图2挂机失败")
             return self._failed("图2挂机失败")
         self._at_farm = False
         if self._stopping():
+            self._round_summary(False, "已停止")
             return True
         if not self.trip_to_boss():
+            self._round_summary(False, self._fail_reason or "去图1打BOSS失败")
             return self._failed("去图1打BOSS失败")
+        self._round_summary(True, "")
         return True

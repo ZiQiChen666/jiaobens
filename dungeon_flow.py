@@ -39,6 +39,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
+import flow_log
+
 import creature_curios_keyer as app
 
 try:
@@ -1081,6 +1083,9 @@ class WinGame:
             root = 0
         _owner = "本窗口" if root == int(self.hwnd) else f"0x{root:X}"
         _fg = "本窗口" if fg == int(self.hwnd) else f"0x{fg:X}"
+        self.last_click_info = {"客户区": (cx, cy), "屏幕": (sx, sy),
+                                "前台": _fg, "压着": _owner,
+                                "尺寸": f"{cw}x{ch}"}
         self.log(f"[点击] 客户区({cx},{cy}) → 屏幕({sx},{sy})"
                  f" / 客户区 {cw}x{ch} / 前台 {_fg} / 点击点上压着 {_owner}")
         if self.force_grab or self.click_real():
@@ -1349,10 +1354,49 @@ class DungeonRunner:
         self._icon_checks = 0
         self._icon_miss_shot = False
         self._last_hp_metric = "图标相似度"
+        # 上一次点击的坐标/前台/压着谁（步骤日志用）
+        self.last_click_info: dict = {}
+        self._fail_reason = ""
+        self._round_no = 0
+        # 结构化步骤日志（每轮建一个 trace 文件，见 flow_log.py）
+        self.trace = None
 
     # -- 日志 / 工具 --
     def log(self, text: str) -> None:
-        self._log(f"{self.log_tag} {text}")
+        text = f"{self.log_tag} {text}"
+        trace = getattr(self, "trace", None)
+        if trace is not None:
+            trace.note(text)
+        else:
+            self._log(text)
+
+    def kind_name(self) -> str:
+        return "副本"
+
+    def _new_trace(self, title: str = "") -> None:
+        """开一个新 trace（每轮一个文件；上一轮没走完就先收掉）。"""
+        old = getattr(self, "trace", None)
+        if old is not None and not getattr(old, "closed", True):
+            try:
+                old.summary(False, "上一轮中断（没走完）")
+            except Exception:
+                pass
+        try:
+            hwnd = int(getattr(self.game, "hwnd", 0) or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd <= 0:
+            # 自检用的假窗口（hwnd=0）：不写 trace 文件，别把真日志挤掉
+            self.trace = None
+            return
+        try:
+            self.trace = flow_log.StepLog(
+                self.kind_name(), hwnd,
+                log=lambda t: self._log(f"{self.log_tag} {t}"),
+                title=str(title or self.log_tag),
+            )
+        except Exception:
+            self.trace = None
 
     def _stopping(self) -> bool:
         if self.stop_event is not None and self.stop_event.is_set():
@@ -1984,17 +2028,23 @@ class DungeonRunner:
         多开时整段拿住 _INPUT_LOCK，免得别的窗口在中间把前台抢走。
         """
         key = self.open_map_key()
+        st = self.trace.start("开图", 开图键=key,
+                             已开过=bool(self._map_assumed_open))             if self.trace is not None else None
         with _INPUT_LOCK:
             if self._map_assumed_open:
                 self.log("上次按「" + key + "」后还没点成功 → 地图应该还开着，"
                          "这次不再按（再按一次会关掉，接着点就会走偏）")
                 self._last_map_frame = self.grab()
+                if st is not None:
+                    st.ok(已开过=True, 按M=False)
                 return True
             if not self._ensure_foreground_strict():
-                self.log(f"⚠ 开地图前没抢到前台（现在前台是"
-                         f"{self._foreground_desc() or '其它窗口'}）→ "
+                now_fg = self._foreground_desc() or "其它窗口"
+                self.log(f"⚠ 开地图前没抢到前台（现在前台是{now_fg}）→ "
                          "开图键会被吃掉，这次不点地图点位（避免走偏）")
                 self._last_map_frame = None
+                if st is not None:
+                    st.fail("没抢到前台", 前台=False, 现在前台=now_fg)
                 return False
             self.log(f"按「{key}」开地图"
                      f"（窗口 {getattr(self.game, 'client_size', '?')}）")
@@ -2020,6 +2070,9 @@ class DungeonRunner:
             self.log(f"[开图] 按M后画面变化 {diff:.2f}（{hint}）；"
                      f"之后 0.25s 又变化 {still:.3f}")
             self._last_map_frame = after2
+            if st is not None:
+                st.ok(diff=round(diff, 3), still=round(still, 3), hint=hint,
+                      按M=True)
             return True
 
     def recover_ui(self, reason: str = "") -> None:
@@ -2222,8 +2275,13 @@ class DungeonRunner:
                    一出现就立刻返回 True，不用等走完。
         sleep_after：没盯到东西时，要不要把剩余时间等完（进本那边不等）。
         """
+        st = self.trace.start("寻路", 描述=desc,
+                             点=(float(point[0]), float(point[1])) if point else None,
+                             等待=round(float(wait), 1))             if self.trace is not None else None
         if not point:
             self.log(f"「{desc}」没有标定，跳过")
+            if st is not None:
+                st.fail("没有标定点")
             return False
         self.ensure_mount()
         self.log(f"点「{desc}」({float(point[0]):.3f}, {float(point[1]):.3f})"
@@ -2233,12 +2291,16 @@ class DungeonRunner:
         with _INPUT_LOCK:
             if not self.open_map():
                 self.log(f"「{desc}」：开地图失败（没抢到前台）→ 这次不点，避免走偏")
+                if st is not None:
+                    st.fail("开图失败（没抢到前台）", 开图=False)
                 return False
             map_ref = self._last_map_frame
             self.game.snapshot(f"点击前_{desc}")
             if not self._click_map_point(point, map_ref):
                 self.log(f"点击「{desc}」失败")
                 self.game.snapshot(f"fail_点击_{desc}")
+                if st is not None:
+                    st.fail("点击失败", **self.last_click_info)
                 return False
             # 点完看画面有没有动：0.6s / 1.2s 都没变化 = 这一下没生效
             self.game.sleep(0.6)
@@ -2252,10 +2314,20 @@ class DungeonRunner:
             moved = "角色应该在走（画面变了）" if d2 >= 0.10 else (
                 "画面几乎没变 → 这一下可能没生效（点空了/在后台）")
             self.log(f"[寻路] 点完 0.6s 变化 {d1:.2f} / 1.2s {d2:.2f} → {moved}")
+            if st is not None:
+                st.metric(d06=round(d1, 3), d12=round(d2, 3),
+                          走动=moved,
+                          前台=self.last_click_info.get("前台"),
+                          压着=self.last_click_info.get("压着"),
+                          屏幕=self.last_click_info.get("屏幕"))
             if 0.0 <= d2 < 0.10:
                 self.game.snapshot(f"fail_没走动_{desc}")
                 txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
                 self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                if st is not None:
+                    st.metric(ocr_像地图=bool(("当前所在" in txt)
+                                              or ("自动寻路" in txt)),
+                              ocr=txt[:60])
                 if ("当前所在" in txt) or ("自动寻路" in txt):
                     self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
                              "（或者地图没关/没开）")
@@ -2272,11 +2344,17 @@ class DungeonRunner:
         start = self.game.now()
         if (watch or {}).get("roi"):
             if self.wait_anchor_still(watch, wait, name):
+                if st is not None:
+                    st.ok(到达="锚点命中")
                 return True
+            if st is not None:
+                st.metric(到达="锚点没命中")
         if sleep_after:
             left = wait - (self.game.now() - start)
             if left > 0:
                 self.game.sleep(left)
+        if st is not None:
+            st.ok(到达="按时长")
         return True
 
     def after_map_click(self, reference=None) -> None:
@@ -3067,6 +3145,8 @@ class DungeonRunner:
         tries = max(1, int(farm.get("boss_retry", 3) or 1))
         travel = float(farm.get("travel_wait", 30.0))
         spec = self._anchor_of("boss_present")
+        st = (self.trace.start("找BOSS", 次数=tries, 等寻路=round(travel, 1))
+              if self.trace is not None else None)
         for attempt in range(1, tries + 1):
             if self._stopping():
                 return False
@@ -3085,19 +3165,30 @@ class DungeonRunner:
                 continue
             if not (spec or {}).get("roi"):
                 self.game.sleep(travel)
+                if st is not None:
+                    st.ok(到达="没框 BOSS 身形，按时间等")
                 return True
             self.release_focus()
             self.log("等角色停下（画面不动了再识别 BOSS 身形/小鹿）")
+            sim, ink = self.anchor_metrics(spec, self.grab())
             if self.wait_anchor_still(
                     spec, 10.0, "BOSS 身形", need=3,
                     matcher=self.boss_body_visible,
                     still_seconds=float(spec.get("still_seconds", 0.8) or 0.8)):
+                if st is not None:
+                    st.ok(第几次=attempt, 最相似=round(sim, 2),
+                          占比=round(ink, 2))
                 return True
+            if st is not None:
+                st.metric(第几次=attempt, 最相似=round(sim, 2),
+                          占比=round(ink, 2))
             self.game.snapshot(f"fail_找BOSS_{attempt}")
             self.log(f"没识别到「BOSS 身形」（第 {attempt} 次）→ 回地图重新点 BOSS 点；"
                      "截图已存 runs/")
             self.recover_ui("到点后没看到 BOSS（可能走歪了）")
         self.log(f"BOSS 点确认失败：{tries} 次都没识别到 BOSS 身形")
+        if st is not None:
+            st.fail(f"{tries} 次都没认到 BOSS 身形")
         return False
 
     def fight_until_finish(self) -> bool:
@@ -3132,7 +3223,14 @@ class DungeonRunner:
 
         if self._map_assumed_open:
             self.log("地图还开着（上一次点击没生效）→ 不开打，先退出去重新寻路")
+            if self.trace is not None:
+                self.trace.start("打BOSS", 地图还开着=True).fail(
+                    "地图还开着，不开打")
             return False
+        st = (self.trace.start("打BOSS", 上限=round(seconds, 0),
+                               判死=("血量图标" if (self._anchor_of("boss_hp") or {})
+                                     .get("roi") else "只按时间"))
+              if self.trace is not None else None)
         self.release_focus()
         self.log(f"开始打怪（上限 {seconds:.0f}s；"
                  + ("BOSS 血量图标没了就算打完）" if (hp_spec or {}).get("roi")
@@ -3306,6 +3404,9 @@ class DungeonRunner:
 
             self.game.sleep(interval)
         self.stop_ocr_worker()
+        if st is not None:
+            st.ok(用时=round(self.game.now() - start, 0),
+                  判死=("BOSS 死了" if misses >= need_miss else "按时间停"))
         return True
 
     def run_loops(self) -> bool:
@@ -3377,6 +3478,8 @@ class DungeonRunner:
 
         self._hp_ocr_logged = False
         self.release_focus()
+        st = (self.trace.start("挂机", 描述=desc, 时长=round(seconds, 0))
+              if self.trace is not None else None)
         self.log(f"{desc}：{seconds:.0f}s（喝药 {potion_every:.0f}s / "
                  f"拾取 {pickup_every:.0f}s）")
         if hp_threshold > 0 and farm.get("hp_roi"):
@@ -3507,6 +3610,9 @@ class DungeonRunner:
 
         self.stop_ocr_worker()
         self.log(f"{desc}：结束（{self.game.now() - start:.0f}s）")
+        if st is not None:
+            st.ok(实际秒=round(self.game.now() - start, 0),
+                  切换=(self._switch_to or "继续"))
         return True
 
     # -- 疲劳检测（退出副本后） --
@@ -3725,8 +3831,12 @@ class DungeonRunner:
 
     def run_round(self, seconds: Optional[float] = None) -> bool:
         """一轮：按疲劳决定【打怪点挂机】还是【打BOSS副本】。"""
+        self._round_no += 1
+        self._fail_reason = ""
+        self._new_trace()
         self.log("=== 开始一轮 ===")
         self.log("[环境] " + self.env_banner())
+        st = self.trace.start("本轮", 轮=self._round_no)             if self.trace is not None else None
         # 只有「前台模式 + 允许抢占」才需要一开始就切前台；
         # 混合模式只在真正点击时借一下鼠标，点完马上还回去。
         try:
@@ -3751,10 +3861,31 @@ class DungeonRunner:
         if mode == "farm":
             self._mode = "farm"
             if not self.farm_round():
-                return self._failed("打怪点挂机失败")
+                if st is not None:
+                    st.fail("打怪点挂机失败")
+                result = self._failed("打怪点挂机失败")
+                self._round_summary(False, "打怪点挂机失败")
+                return result
+            if st is not None:
+                st.ok(模式="farm")
+            self._round_summary(True, "")
             return True
         self._mode = "boss"
-        return self.boss_round(seconds)
+        ok = self.boss_round(seconds)
+        if st is not None:
+            (st.ok(模式="boss") if ok
+             else st.fail(self._fail_reason or "BOSS 流程失败"))
+        self._round_summary(ok, self._fail_reason)
+        return ok
+
+    def _round_summary(self, ok: bool, reason: str = "") -> None:
+        trace = getattr(self, "trace", None)
+        if trace is None:
+            return
+        try:
+            trace.summary(bool(ok), "" if ok else str(reason or ""))
+        except Exception:
+            pass
 
     def boss_round(self, seconds: Optional[float] = None) -> bool:
         """一次 BOSS 副本：进本 → BOSS 点 → 打怪 → 拾取 → 退出。
@@ -3804,19 +3935,31 @@ class DungeonRunner:
                 if not self._fight_clones(kills, at_boss=True):
                     return self._failed("BOSS 点打怪失败")
         else:
-            if not self.enter_dungeon():
+            st_in = self.trace.start("进本") if self.trace is not None else None
+            ok_in = self.enter_dungeon()
+            if st_in is not None:
+                (st_in.ok() if ok_in else st_in.fail("进本失败", 结果="没进本"))
+            if not ok_in:
                 return self._failed("进副本失败")
             if not self._fight_clones(kills):
                 return self._failed("BOSS 点打怪失败")
         self.loot_before_exit()
-        if not self.exit_dungeon():
+        st_exit = self.trace.start("退出") if self.trace is not None else None
+        ok_exit = self.exit_dungeon()
+        if st_exit is not None:
+            (st_exit.ok() if ok_exit else st_exit.fail("退出副本失败"))
+        if not ok_exit:
             return self._failed("退出副本失败")
         self.gap("退出后缓冲")
         self.release_focus()
         self.restore_user_foreground()
         wh = self.p.get("warehouse") or {}
         if wh.get("enabled", True) and str(wh.get("after", "exit")) == "exit":
-            if not self.deposit_to_warehouse():
+            st_wh = self.trace.start("仓库") if self.trace is not None else None
+            ok_wh = self.deposit_to_warehouse()
+            if st_wh is not None:
+                (st_wh.ok() if ok_wh else st_wh.fail("放仓库失败"))
+            if not ok_wh:
                 return self._failed("放入仓库失败")
         return True
 
@@ -3837,6 +3980,7 @@ class DungeonRunner:
         return True
 
     def _failed(self, reason: str) -> bool:
+        self._fail_reason = str(reason)
         self.log(f"本轮失败：{reason}")
         try:
             self.game.snapshot(f"fail_{reason}")
@@ -3856,6 +4000,7 @@ class DungeonRunner:
             self.log(f"=== [试运行] {desc}：没有可测的标定点 ===")
             return False
         total = len(pts)
+        self._new_trace("试运行")
         self.log(f"=== [试运行] {desc}：共 {total} 个标定点，"
                  "用真实鼠标逐个点，注意看角色走位 ===")
         self.release_focus()
@@ -3880,9 +4025,14 @@ class DungeonRunner:
             self.log(f"[试运行] {i}/{total} {label} → "
                      f"({nx:.3f}, {ny:.3f})"
                      + ("（先开地图）" if open_map else ""))
+            st_p = (self.trace.start("试运行点", 序=f"{i}/{total}", 名称=label,
+                                     点=(round(nx, 3), round(ny, 3)))
+                    if self.trace is not None else None)
             if open_map:
                 if not self.open_map():
                     self.log(f"[试运行] {i}/{total} {label}：地图没确认打开，跳过这次点击")
+                    if st_p is not None:
+                        st_p.fail("开图失败")
                     bad += 1
                     continue
             ok = self.game.click_norm((nx, ny))
@@ -3895,12 +4045,17 @@ class DungeonRunner:
                 bad += 1
                 self.log(f"[试运行] {i}/{total} {label}：点击失败"
                          "（游戏窗口可能没到前台）")
+                if st_p is not None:
+                    st_p.fail("点击失败", **self.last_click_info)
                 continue
             if wait > 0:
                 self.log(f"[试运行] {i}/{total} {label}：已点击，"
                          f"等 {wait:.0f}s 看角色去哪")
                 self.game.sleep(wait)
+            if st_p is not None:
+                st_p.ok(**self.last_click_info)
         self.log(f"=== [试运行] {desc} 结束：成功 {total - bad}/{total} ===")
+        self._round_summary(bad == 0, f"{bad} 个点失败")
         return bad == 0
 
     def run(self, rounds: Optional[int] = None,

@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 28, 2, 0),
-    prodvers=(3, 28, 2, 0),
+    filevers=(3, 29, 0, 0),
+    prodvers=(3, 29, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.28.2（排查「寻不到路」：开图/点击/寻路全过程日志 + 失败截图）'),
-        StringStruct('FileVersion', '3.28.2.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.0（结构化步骤日志：每一步带序号/耗时/关键数字，一键出诊断报告）'),
+        StringStruct('FileVersion', '3.29.0.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.28.2.0')
+        StringStruct('ProductVersion', '3.29.0.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

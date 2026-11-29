@@ -957,11 +957,14 @@ class CrossTab(QWidget):
         self.btn_stop.clicked.connect(self._stop)
         self.lbl_state = QLabel("未运行")
         self.lbl_state.setObjectName("muted")
+        self.btn_report = QPushButton("诊断报告")
+        self.btn_report.clicked.connect(self._diag_report)
         row.addWidget(self.btn_start)
         row.addWidget(self.btn_dry)
         row.addWidget(self.btn_test_go)
         row.addWidget(self.btn_test_back)
         row.addWidget(self.btn_stop)
+        row.addWidget(self.btn_report)
         row.addWidget(self.lbl_state, 1)
         v.addLayout(row)
         self.log = QPlainTextEdit()
@@ -2106,6 +2109,25 @@ class CrossTab(QWidget):
         self._log(f"=== 跨图打BOSS 开始：图2「{point.get('name')}」挂机 → "
                   f"图1 打BOSS → 回图2 ===")
         self.thread.start()
+
+
+    def _diag_report(self) -> None:
+        """生成「诊断报告」：本轮/最近几轮的步骤表 + 失败原因 + 日志尾巴。"""
+        try:
+            import flow_log
+            text = flow_log.report(last_runs=2)
+            path = flow_log.save_report(text)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"{type(exc).__name__}: {exc}")
+            return
+        self._log("========== 诊断报告 ==========")
+        for line in text.splitlines():
+            self._log(line)
+        self._log(f"报告已保存：{path}")
+        QMessageBox.information(
+            self, "诊断报告",
+            "已生成诊断报告：" + (chr(10) + path if path else "") + chr(10)
+            + chr(10) + "内容已经写进本页日志（可以直接复制发人）。")
 
     def _stop(self) -> None:
         thread = self.thread

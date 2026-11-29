@@ -1348,10 +1348,16 @@ class DungeonTab(QWidget):
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self._stop_single)
+        self.btn_report = QPushButton("诊断报告")
+        self.btn_report.setToolTip(
+            "把这轮（最近两轮）每一步的耗时/关键数字/失败原因整理成一份报告，"
+            "写进日志并保存到 %APPDATA%\\CreatureCuriosKeyer\\report_*.txt")
+        self.btn_report.clicked.connect(self._diag_report)
         row.addWidget(self.btn_probe)
         row.addWidget(self.btn_dry)
         row.addWidget(self.btn_start)
         row.addWidget(self.btn_stop)
+        row.addWidget(self.btn_report)
         self.lbl_state = QLabel("未运行")
         self.lbl_state.setObjectName("muted")
         row.addWidget(self.lbl_state, 1)
@@ -2117,6 +2123,25 @@ class DungeonTab(QWidget):
         self._log(f"=== 试运行标定点：共 {len(pts)} 个"
                   "（真实鼠标逐个点，注意看角色走位）===")
         self._launch(0, hwnd, 1, dry=False, mode="points")
+
+
+    def _diag_report(self) -> None:
+        """生成「诊断报告」：本轮/最近几轮的步骤表 + 失败原因 + 日志尾巴。"""
+        try:
+            import flow_log
+            text = flow_log.report(last_runs=2)
+            path = flow_log.save_report(text)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"{type(exc).__name__}: {exc}")
+            return
+        self._log("========== 诊断报告 ==========")
+        for line in text.splitlines():
+            self._log(line)
+        self._log(f"报告已保存：{path}")
+        QMessageBox.information(
+            self, "诊断报告",
+            "已生成诊断报告：" + (chr(10) + path if path else "") + chr(10)
+            + chr(10) + "内容已经写进本页日志（可以直接复制发人）。")
 
     def _stop_single(self) -> None:
         thread = self.threads.get(0)

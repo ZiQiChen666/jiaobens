@@ -1,4 +1,4 @@
-# CreatureCurios 后台按键器 v3.28.2
+# CreatureCurios 后台按键器 v3.29.0
 
 Windows 桌面小工具：绑定 `CreatureCurios` 窗口后，在后台循环投递 `A`
 （可选空格拾取），可选技能、喝药、疲劳检测、定时提醒，支持**自动打BOSS**、**后台回放（不抢鼠标键盘）**，
@@ -496,6 +496,8 @@ ACCEL 恢复 accel=(6, 10, 1) speed=13
 | `verify_cross_flow.py` | 跨图打BOSS 自检（打怪点/去程/回程/BOSS 顺序） |
 | `verify_ui_layout.py` | 界面自检（检查网格控件有没有叠在一起） |
 | `%APPDATA%\CreatureCuriosKeyer\startup.log` | 启动自检日志（副本页是否加载成功） |
+| `%APPDATA%\CreatureCuriosKeyer\trace\*.jsonl` | 步骤级日志（每轮一个，机器可读） |
+| `%APPDATA%\CreatureCuriosKeyer\report_*.txt` | 「诊断报告」按钮生成的报告 |
 | `verify_dungeon_flow.py` | 副本流程状态机自检（假窗口，秒级） |
 | `verify_fatigue_background.py` | 疲劳后台点击自检（不移动鼠标） |
 | `requirements.txt` | Python 依赖 |
@@ -1108,6 +1110,36 @@ python dungeon_flow.py --run --window CreatureCurios --boss-seconds 90
 - v3.26.8 改回**客户区换算**：客户区原点 + 归一化 × 客户区宽高；
   鼠标宏录制也按客户区归一化，和标定截图完全一致。
 - 自检里加了坐标用例（后台/真实鼠标/宏录制），防止再改错。
+
+### 结构化步骤日志 + 一键诊断报告（v3.29.0）
+
+以前只有一份纯文本 `flow_debug.log`，出问题只能一行行翻。现在每个流程（副本 /
+跨图 / 自动化）都会记**步骤级日志**：
+
+```
+[S03] 开图 … START: 开图键=m  已开过=否
+[S03] 开图 · diff=0.06  still=0.002  hint=画面几乎没变（M 可能被吃掉了）
+[S03] 开图 … OK 0.91s  diff=0.06  still=0.002  hint=…  按M=是
+[S04] 寻路 … START: 描述=BOSS 点  点=(0.542, 0.537)  等待=28
+[S04] 寻路 · d06=0.03  d12=0.04  走动=画面几乎没变 → 这一下可能没生效  前台=本窗口  压着=本窗口
+[S04] 寻路 … OK 28.4s  到达=锚点命中
+```
+
+- 每一步都有：序号 `S03`、耗时、成功/失败、以及**关键数字**
+  （开图后的画面变化、点击坐标/前台/压着谁、点完 0.6s/1.2s 画面变化、
+  BOSS 相似度…）。
+- 文件位置：
+  - `%APPDATA%\CreatureCuriosKeyer\trace\<类型>_<句柄>_<时间>.jsonl`（机器可读，一行一个 JSON）
+  - 同目录同名 `.log`（这一轮的人类可读日志）
+  - 自动只留最近 30 轮，不会无限涨。
+- 每轮结束会写一条 **summary**，并在界面日志里打一段「诊断摘要」：
+  成功/失败、失败在哪一步、每步耗时和关键数字、以及一句**可能原因**。
+- 「副本流程 / 跨图打BOSS / 自动化合」三个页的「停止」旁边都有 **诊断报告** 按钮：
+  点一下就会把最近两轮整理成报告，写进本页日志，并保存到
+  `%APPDATA%\CreatureCuriosKeyer\report_<时间>.txt`（可以直接发我）。
+
+> 出问题时：点「诊断报告」，把日志里那段或 `report_*.txt` 发我；
+> 需要更细的就发 `trace\` 里最新那个 `.jsonl`。
 
 ### 副本挂机「乱打怪」：开图回到 3.25.17 的逻辑（v3.28.1）
 
