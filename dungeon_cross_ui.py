@@ -1985,6 +1985,7 @@ class CrossTab(QWidget):
         sigs = [t for t in (spec.get("sigs") or []) if t]
         added = 0
         self._log("采 BOSS 样本：连拍 10 张（每 0.3 秒一张）…")
+        self._log("提示：采样本时地图要关着（按 M 关图），否则会把地图界面采成 BOSS 身形")
         for _ in range(10):
             frame = app.capture_client_bgra(hwnd)[0]
             if frame is None:

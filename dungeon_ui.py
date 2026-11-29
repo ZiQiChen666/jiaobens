@@ -1805,6 +1805,7 @@ class DungeonTab(QWidget):
             sigs.insert(0, spec["sig"])
         added = 0
         grid = int(spec.get("grid", 12))
+        self._log("提示：采样本时地图要关着（按 M 关图），否则会把地图界面采成 BOSS 身形")
         for i in range(10):
             frame = app.capture_client_bgra(hwnd)[0]
             if frame is None:
@@ -1851,10 +1852,13 @@ class DungeonTab(QWidget):
                                "程序会连拍多帧量填充比例，≥90% 才算加载完"),
             "farm.boss_present": ("BOSS 身形",
                                   "框住 BOSS 本体（身上的特征，不要框会动的特效）；"
-                                  "跑到 BOSS 点后相似度够高才开始打，不够就重新寻路"),
+                                  "跑到 BOSS 点后相似度够高才开始打，不够就重新寻路。"
+                                  + chr(10) + "⚠ 框之前先确认地图已经关掉（按 M 关图）："
+                                  "地图界面上的 BOSS 标记不算，框错了会「乱打怪」。"),
             "farm.boss_hp": ("BOSS 血量图标",
                              "框住 BOSS 头顶的血条，或者那个「打 BOSS 才出现」的图标；"
-                             "开打时程序会拍下它的样子，图标连续几次消失就判定 BOSS 已死"),
+                             "开打时程序会拍下它的样子，图标连续几次消失就判定 BOSS 已死。"
+                             + chr(10) + "⚠ 同样要先把地图关掉再框。"),
         }
         title, info = titles.get(where, ("识别区域", ""))
         if pick_region(self, hwnd, self.profile, where, title, info):

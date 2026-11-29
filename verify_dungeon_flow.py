@@ -1735,141 +1735,113 @@ r9 = df.DungeonRunner(g9, build_profile(), log=lambda _s: None, stop_event=stop)
 r9.run_round()
 check("停止事件立即生效", g9.t < 10.0, f"t={g9.t:.1f}")
 
-# ---- 10) 开地图确认（多开“一个号走偏”的修复）---------------------------
-# 旧逻辑只看“按 M 前后画面差异 ≥0.15”，但实测世界→地图只有 0.10~0.14，
-# 世界自己在动也有 0.05~0.11 → 基本永远不会“确认开图”，于是盲点地图点，
-# 地图没开时点到世界里 → 角色朝那个方向走 = 走偏。
-# 现在：记一张地图画面特征，有明显样本时“确认才点”。
-import os as _os
-import tempfile as _tempfile
-
-_SIG_DIR = _tempfile.mkdtemp(prefix="cck_sig_")
-_ORIG_SIG_PATH = df.map_sig_store_path
-df.map_sig_store_path = lambda: _os.path.join(_SIG_DIR, "map_sig.json")
-df._MAP_SIG_CACHE.clear()
-
-_SW, _SH = 200, 120
-
-
-def _world_frame(marker: int = 0):
-    arr = np.full((_SH, _SW, 4), 40, np.uint8)
-    arr[..., 3] = 255
-    arr[30:60, 20:60] = [60, 130, 200, 255]
-    if marker:
-        arr[70:80, 100 + marker:120 + marker] = [200, 90, 60, 255]
-    return (_SW, _SH, arr.tobytes())
-
-
-def _map_frame(marker: int = 0):
-    # 整屏亮色面板 + 网格：和世界画面在 12×12 特征上差异巨大
-    arr = np.full((_SH, _SW, 4), 205, np.uint8)
-    arr[..., 3] = 255
-    arr[::8, :] = [120, 120, 120, 255]
-    arr[:, ::8] = [120, 120, 120, 255]
-    arr[10:16, 10:18] = [230, 60, 60, 255]
-    if marker:
-        arr[95:105, 20 + marker:30 + marker] = [30, 200, 60, 255]
-    return (_SW, _SH, arr.tobytes())
-
-
+# ---- 10) 开地图 / 盲点保护（按 3.25.17 的做法：不靠画面猜） --------------
+# 3.25.17 的做法：抢前台 → 按 M → 等 0.8s → 点地图点。
+# 现在只加了两个“确定性”的保险，不再用画面差异判断地图开没开：
+#   · 上次按了 M 但还没点成功 → 地图很可能还开着，下次不再按 M；
+#   · 没抢到前台 → 按 M 会被吃掉 → 这一次不点（避免点到世界里走偏）。
 class MapToggleGame(FakeGame):
-    """地图开/关的假窗口：按 M 切换；broken=True 时按了没反应。"""
+    """地图开/关的假窗口：按 M 切换，click_norm 可以设置成功/失败。"""
 
-    client_size = (1280, 720)     # 只为让样本 key 稳定（帧仍是小图，不走 OCR）
-
-    def __init__(self, start_open=False, broken=False):
+    def __init__(self, click_ok=True, foreground_ok=True):
         super().__init__()
-        self.map_open = bool(start_open)
-        self.broken = bool(broken)
+        self.click_ok = click_ok
+        self.foreground_ok = foreground_ok
+        self.map_open = False
 
     def ensure_foreground(self):
-        return True
+        return self.foreground_ok
 
     def tap(self, name):
         self.actions.append(("tap", name))
-        if name == "m" and not self.broken:
+        if name == "m":
             self.map_open = not self.map_open
         return True
 
-    def grab(self):
-        self.grab_count += 1
-        return _map_frame() if self.map_open else _world_frame()
+    def click_norm(self, point, keep_cursor=False):
+        ok = super().click_norm(point)
+        return ok and self.click_ok
 
 
-try:
-    _sig_map = df.map_signature(_map_frame())
-    _sig_map2 = df.map_signature(_map_frame(marker=6))
-    _sig_world = df.map_signature(_world_frame(marker=6))
-    check("地图样本：整屏 12×12 特征 144 个数", len(_sig_map) == 144,
-          str(len(_sig_map)))
-    check("地图样本：地图 vs 地图（标记动了）很像",
-          df.map_sig_similarity(_sig_map, _sig_map2) >= 0.55,
-          f"{df.map_sig_similarity(_sig_map, _sig_map2):.2f}")
-    check("地图样本：地图 vs 世界完全不像",
-          df.map_sig_similarity(_sig_map, _sig_world) < 0.55,
-          f"{df.map_sig_similarity(_sig_map, _sig_world):.2f}")
-    check("OCR 文字识别：认得出地图界面",
-          df.text_looks_like_map("地图 说明 当前所在 传送 ")
-          and not df.text_looks_like_map("经验增加0 获得【青椒】×2 设置"))
+def make_map_runner(game, **over):
+    prof = build_profile(**over)
+    prof.setdefault("enter", {})["recover_esc"] = over.pop("recover_esc", 0)
+    r = df.DungeonRunner(game, prof, log=lambda _s: None)
+    return r
 
-    # 已经开着 → 不再按 M（再按就关掉，接着点就走偏）
-    g_open = MapToggleGame(start_open=True)
-    r_open = df.DungeonRunner(g_open, build_profile(), log=lambda _s: None)
-    r_open._map_sigs = [list(_sig_map)]
-    _ok_open = r_open.open_map()
-    _open_m = [a for a in g_open.actions if a == ("tap", "m")]
-    check("地图已开：直接认下来，不再按 M",
-          _ok_open is True and len(_open_m) == 0 and r_open._last_map_frame,
-          f"ok={_ok_open} taps={len(_open_m)}")
 
-    # 关着 → 按一次 M，确认到地图才算开
-    g_closed = MapToggleGame(start_open=False)
-    r_closed = df.DungeonRunner(g_closed, build_profile(), log=lambda _s: None)
-    r_closed._map_sigs = [list(_sig_map)]
-    _ok_closed = r_closed.open_map()
-    _closed_m = [a for a in g_closed.actions if a == ("tap", "m")]
-    check("地图关着：按 M 一次并确认到地图",
-          _ok_closed is True and len(_closed_m) == 1,
-          f"ok={_ok_closed} taps={len(_closed_m)}")
+g_map = MapToggleGame()
+r_map = make_map_runner(g_map)
+_m0 = [a for a in g_map.actions if a == ("tap", "m")]
+_ok0 = r_map.open_map()
+_m1 = [a for a in g_map.actions if a == ("tap", "m")]
+check("开地图：没开过就按 M 一次（3.25.17 做法）",
+      _ok0 is True and len(_m0) == 0 and len(_m1) == 1 and r_map._map_assumed_open,
+      f"m={len(_m1)} assumed={r_map._map_assumed_open}")
 
-    # 按 M 也没反应 → 不许点地图点（宁可不走，也不走偏）
-    g_stuck = MapToggleGame(start_open=False, broken=True)
-    r_stuck = df.DungeonRunner(g_stuck, build_profile(), log=lambda _s: None)
-    r_stuck._map_sigs = [list(_sig_map)]
-    _ok_stuck = r_stuck._goto((0.20, 0.30), 1.0, "走偏测试点")
-    _stuck_clicks = [a for a in g_stuck.actions if a[0] == "click"]
-    _stuck_m = [a for a in g_stuck.actions if a == ("tap", "m")]
-    check("地图开不了：_goto 直接失败、一次地图点都不点（不盲点）",
-          _ok_stuck is False and len(_stuck_clicks) == 0 and len(_stuck_m) >= 2,
-          f"ok={_ok_stuck} click={len(_stuck_clicks)} m={len(_stuck_m)}")
-    check("地图开不了：不把世界画面当“地图帧”（回收界面不会盲按 ESC）",
-          r_stuck._last_map_frame is None)
+_click_ok = r_map._click_map_point((0.2, 0.3), r_map._last_map_frame)
+check("点地图：点成功后状态回到“没开”（下次会重新按 M）",
+      _click_ok is True and r_map._map_assumed_open is False)
+r_map.open_map()
+_m2 = [a for a in g_map.actions if a == ("tap", "m")]
+check("开地图：上一轮点成功了 → 下一次会重新按 M",
+      len(_m2) == 2, f"m={len(_m2)}")
 
-    # OCR 误判保护：认到“地图”但画面和按 M 前一模一样 → 不能记样本
-    g_false = MapToggleGame(start_open=False, broken=True)
-    r_false = df.DungeonRunner(g_false, build_profile(), log=lambda _s: None)
-    _frame_same = _world_frame(marker=2)
-    check("OCR 误判保护：画面和按 M 前一样 → 不记地图样本",
-          r_false.learn_map_sig(_frame_same, before=_frame_same) is False
-          and len(r_false._map_sigs) == 0)
+# 点击失败 → 地图还开着 → 下次不要再按 M（再按就关掉）
+g_fail = MapToggleGame(click_ok=False)
+r_fail = make_map_runner(g_fail)
+r_fail.open_map()
+_ok_fail = r_fail._click_map_point((0.2, 0.3))
+_m_after_fail = [a for a in g_fail.actions if a == ("tap", "m")]
+r_fail.open_map()
+_m_after_fail2 = [a for a in g_fail.actions if a == ("tap", "m")]
+check("点击失败：地图状态保持“开着”，下一次不再按 M（防止把地图按关）",
+      _ok_fail is False and r_fail._map_assumed_open is True
+      and len(_m_after_fail) == 1 and len(_m_after_fail2) == 1,
+      f"ok={_ok_fail} m={len(_m_after_fail2)}")
 
-    # 样本落盘 / 下次直接读
-    _tmp_runner = df.DungeonRunner(MapToggleGame(), build_profile(),
-                                  log=lambda _s: None)
-    _tmp_runner._map_sigs = [list(_sig_map)]
-    _tmp_runner._store_map_sigs()
-    _store = df._read_map_sig_store()
-    _key = _tmp_runner.map_sig_key()
-    check("地图样本会落盘（多开/下次运行复用）",
-          isinstance(_store.get(_key), list) and len(_store[_key]) >= 1,
-          str(list(_store)))
-    df._MAP_SIG_CACHE.clear()
-    check("地图样本能从盘里读回来",
-          len(df.DungeonRunner(MapToggleGame(), build_profile(),
-                               log=lambda _s: None)._map_sigs) >= 1)
-finally:
-    df.map_sig_store_path = _ORIG_SIG_PATH
-    df._MAP_SIG_CACHE.clear()
+# 没抢到前台 → 按 M 会被吃掉 → open_map 返回 False，_goto 一下都不点
+g_fg = MapToggleGame(foreground_ok=False)
+g_fg.hwnd = 0x1234
+r_fg = make_map_runner(g_fg)
+_ok_fg = r_fg.open_map()
+_goto_ok = r_fg._goto((0.2, 0.3), 1.0, "走偏测试点")
+check("没抢到前台：open_map 返回 False，不去点地图点",
+      _ok_fg is False and _goto_ok is False
+      and not [a for a in g_fg.actions if a[0] == "click"]
+      and not [a for a in g_fg.actions if a == ("tap", "m")],
+      f"open={_ok_fg} goto={_goto_ok}")
+
+# 地图还开着就别开打（这是“乱打怪”的直接原因：在地图界面上打怪）
+g_fight = MapToggleGame()
+r_fight = make_map_runner(g_fight)
+r_fight._map_assumed_open = True
+_ok_fight = r_fight.fight_until_finish()
+check("地图还开着：拒绝开打（不会在地图界面上“乱打怪”）",
+      _ok_fight is False
+      and not [a for a in g_fight.actions if a == ("tap", "a")],
+      f"ok={_ok_fight}")
+
+# 回收界面：只有“按了 M 但没点成功”才按 ESC
+def make_rec(recover_esc, assumed):
+    g = MapToggleGame()
+    p = build_profile()
+    p["enter"]["recover_esc"] = recover_esc
+    r = df.DungeonRunner(g, p, log=lambda _s: None)
+    r._map_assumed_open = assumed
+    return g, r
+
+
+for _esc, _asm, _want, _name in (
+        (0, False, 0, "配置 0 次 → 一下都不按（不会打开设置）"),
+        (0, True, 0, "配置 0 次 + 地图可能开着 → 也不按，等下次直接点"),
+        (1, False, 1, "显式配了 1 次 → 按 3.25.17 的做法收一下"),
+        (1, True, 1, "按了 M 没点成功 + 配 1 次 → 按 1 次"),
+        (2, True, 2, "配置 2 次 → 按 2 次")):
+    g, r = make_rec(_esc, _asm)
+    r.recover_ui("测试")
+    n = len([a for a in g.actions if a == ("tap", "esc")])
+    check(f"回收界面：{_name}", n == _want, f"esc={n} want={_want}")
 
 print()
 if fails:
