@@ -1068,6 +1068,21 @@ class WinGame:
         if self.dry:
             self.log(f"[DRY] click client({cx},{cy}) screen({sx},{sy})")
             return True
+        # 排查“寻不到路”：这一行说明点算得对不对、窗口是不是前台、点上压着谁
+        try:
+            fg = int(win32gui.GetForegroundWindow() or 0)
+        except Exception:
+            fg = 0
+        try:
+            under = int(win32gui.WindowFromPoint((sx, sy)) or 0)
+            root = (int(win32gui.GetAncestor(under, win32con.GA_ROOT))
+                    if under else 0)
+        except Exception:
+            root = 0
+        _owner = "本窗口" if root == int(self.hwnd) else f"0x{root:X}"
+        _fg = "本窗口" if fg == int(self.hwnd) else f"0x{fg:X}"
+        self.log(f"[点击] 客户区({cx},{cy}) → 屏幕({sx},{sy})"
+                 f" / 客户区 {cw}x{ch} / 前台 {_fg} / 点击点上压着 {_owner}")
         if self.force_grab or self.click_real():
             # 标定点位一律用真实鼠标：切前台 → 移光标点一下 → 光标/前台还原。
             # 后台 PostMessage 在有的游戏里会点歪，角色就“跑乱”。
@@ -1164,6 +1179,8 @@ class WinGame:
                     self._release_topmost_and_cover(topmost_set, hidden_cover)
                     return False
                 try:
+                    self.log(f"[真实点击] 光标 → 屏幕({int(x)},{int(y)})，前台 "
+                             + ("本窗口" if fg == self.hwnd else f"0x{fg:X}"))
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
                     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -1893,6 +1910,22 @@ class DungeonRunner:
 
     # -- 动作 --
     # -- 动作 --
+    def ocr_full_text(self, frame=None) -> str:
+        """整屏 OCR（**只用于排查问题**，不参与任何判定）。"""
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        try:
+            if not _OCR_LOCK.acquire(timeout=4.0):
+                return ""
+            try:
+                return app.ocr_text_from_bgra(data, w, h, (0, 0, w, h)) or ""
+            finally:
+                _OCR_LOCK.release()
+        except Exception:
+            return ""
+
     # -- 开地图 --
     def open_map_key(self) -> str:
         """开地图键（跨图流程会换成自己的 cross.map_key）。"""
@@ -1965,10 +1998,28 @@ class DungeonRunner:
                 return False
             self.log(f"按「{key}」开地图"
                      f"（窗口 {getattr(self.game, 'client_size', '?')}）")
+            before = self.grab()
             self.game.tap(key)          # 抢到前台就立刻按，别拖
             self._map_assumed_open = True
             self.game.sleep(0.8)        # 和 3.25.17 一样等一下
-            self._last_map_frame = self.grab()
+            after = self.grab()
+            self.game.sleep(0.25)
+            after2 = self.grab()
+            diff = (self.frame_diff(before, after)
+                    if before is not None and after is not None else -1.0)
+            still = (self.frame_diff(after, after2)
+                     if after is not None and after2 is not None else -1.0)
+            if diff < 0:
+                hint = "拿不到截图"
+            elif diff >= 0.12:
+                hint = "像真的开了"
+            elif diff < 0.04:
+                hint = "画面几乎没变（M 可能被吃掉了）"
+            else:
+                hint = "分不清（可能开了也可能只是世界在动）"
+            self.log(f"[开图] 按M后画面变化 {diff:.2f}（{hint}）；"
+                     f"之后 0.25s 又变化 {still:.3f}")
+            self._last_map_frame = after2
             return True
 
     def recover_ui(self, reason: str = "") -> None:
@@ -2184,9 +2235,35 @@ class DungeonRunner:
                 self.log(f"「{desc}」：开地图失败（没抢到前台）→ 这次不点，避免走偏")
                 return False
             map_ref = self._last_map_frame
+            self.game.snapshot(f"点击前_{desc}")
             if not self._click_map_point(point, map_ref):
                 self.log(f"点击「{desc}」失败")
+                self.game.snapshot(f"fail_点击_{desc}")
                 return False
+            # 点完看画面有没有动：0.6s / 1.2s 都没变化 = 这一下没生效
+            self.game.sleep(0.6)
+            fr1 = self.grab()
+            self.game.sleep(0.6)
+            fr2 = self.grab()
+            d1 = (self.frame_diff(map_ref, fr1)
+                  if map_ref is not None and fr1 is not None else -1.0)
+            d2 = (self.frame_diff(map_ref, fr2)
+                  if map_ref is not None and fr2 is not None else -1.0)
+            moved = "角色应该在走（画面变了）" if d2 >= 0.10 else (
+                "画面几乎没变 → 这一下可能没生效（点空了/在后台）")
+            self.log(f"[寻路] 点完 0.6s 变化 {d1:.2f} / 1.2s {d2:.2f} → {moved}")
+            if 0.0 <= d2 < 0.10:
+                self.game.snapshot(f"fail_没走动_{desc}")
+                txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
+                self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                if ("当前所在" in txt) or ("自动寻路" in txt):
+                    self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
+                             "（或者地图没关/没开）")
+                else:
+                    self.log("[寻路][诊断] OCR 没认到地图界面 → 画面更像游戏世界"
+                             "（说明点在世界里，角色只是没走到）")
+            else:
+                self.game.snapshot(f"点击后_{desc}")
             self.release_focus()
             self.after_map_click(reference=map_ref)
 
@@ -2997,7 +3074,8 @@ class DungeonRunner:
             pt = self._offset_point(farm.get("boss_pt"), attempt - 1, radius)
             self.log(f"前往 BOSS 点（第 {attempt}/{tries} 次"
                      + (f"，地图点微调 {pt[0]:.3f},{pt[1]:.3f}" if attempt > 1 else "")
-                     + "）")
+                     + f"）  地图状态 assumed_open={self._map_assumed_open}")
+            self.log("[环境] " + self.env_banner())
             # 走路时画面一直在动，先不识别；等停下来再看 BOSS
             if not self._goto(pt, travel, "BOSS 点", sleep_after=False):
                 return False
@@ -3015,7 +3093,9 @@ class DungeonRunner:
                     matcher=self.boss_body_visible,
                     still_seconds=float(spec.get("still_seconds", 0.8) or 0.8)):
                 return True
-            self.log("没识别到「BOSS 身形」→ 回地图重新点 BOSS 点")
+            self.game.snapshot(f"fail_找BOSS_{attempt}")
+            self.log(f"没识别到「BOSS 身形」（第 {attempt} 次）→ 回地图重新点 BOSS 点；"
+                     "截图已存 runs/")
             self.recover_ui("到点后没看到 BOSS（可能走歪了）")
         self.log(f"BOSS 点确认失败：{tries} 次都没识别到 BOSS 身形")
         return False
@@ -3619,9 +3699,34 @@ class DungeonRunner:
         return False
 
     # -- 一轮 --
+    def env_banner(self) -> str:
+        """窗口/前台/最小化/尺寸 一行说明（排查“寻不到路”先看这行）。"""
+        hwnd = int(getattr(self.game, "hwnd", 0) or 0)
+        bits = [f"窗口 0x{hwnd:X}"]
+        try:
+            bits.append("前台" if int(win32gui.GetForegroundWindow() or 0) == hwnd
+                        else f"后台（前台是 {self._foreground_desc() or '?'}）")
+        except Exception:
+            pass
+        try:
+            bits.append("已最小化=是" if win32gui.IsIconic(hwnd) else "最小化=否")
+        except Exception:
+            pass
+        bits.append(f"客户区 {getattr(self.game, 'client_size', '?')}")
+        cal = (self.p or {}).get("calib_client_size")
+        if cal:
+            bits.append(f"标定 {int(cal[0])}x{int(cal[1])}")
+        try:
+            bits.append(f"输入模式 {self.game.input_mode()}")
+            bits.append(f"点击方式 {'后台' if not self.game.click_real() else '真实鼠标'}")
+        except Exception:
+            pass
+        return " / ".join(bits)
+
     def run_round(self, seconds: Optional[float] = None) -> bool:
         """一轮：按疲劳决定【打怪点挂机】还是【打BOSS副本】。"""
         self.log("=== 开始一轮 ===")
+        self.log("[环境] " + self.env_banner())
         # 只有「前台模式 + 允许抢占」才需要一开始就切前台；
         # 混合模式只在真正点击时借一下鼠标，点完马上还回去。
         try:
