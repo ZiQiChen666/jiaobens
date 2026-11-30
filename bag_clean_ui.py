@@ -149,7 +149,7 @@ class BagTab(QWidget):
     # 顶部 / 公共标定
     # ------------------------------------------------------------------
     def _build_header(self) -> QWidget:
-        box = QGroupBox("清理背包（B 开背包 → 杂货铺 → 各分页依次右键 → 出售键/确定）")
+        box = QGroupBox("清理背包（先点杂货铺 → B 开背包 → 各分页：右键格子 → 确定 → 售出，卖空自动停）")
         row = QHBoxLayout(box)
         self.lbl_window = QLabel("未绑定")
         self.lbl_window.setWordWrap(True)
@@ -179,8 +179,9 @@ class BagTab(QWidget):
 
         self._pt_labels: dict[str, QLabel] = {}
         for row, (key, name, tip) in enumerate((
-                ("shop", "杂货铺", "背包界面上打开「杂货铺/商店」的按钮位置"),
-                ("confirm", "确定按钮", "右键材料后弹窗里「确定」的位置（不点确定可留空）"),
+                ("shop", "杂货铺", "打开「杂货铺/商店」的按钮位置（第一步先点它）"),
+                ("confirm", "确定", "右键格子后弹窗里「确定」的位置"),
+                ("sell", "售出", "「售出」按钮的位置（点完确定再点它）"),
         ), start=1):
             btn = QPushButton("标点")
             btn.setFixedWidth(72)
@@ -195,7 +196,7 @@ class BagTab(QWidget):
 
         g.addWidget(_hint(
             "背包界面识别区域：把背包打开再框标题/边框这种固定不变的一小块。"
-            "「确定」如果不用点（只按出售键）可以留空。"), 3, 0, 1, 3)
+            "顺序是：先点「杂货铺」→ 再按 B 开背包 → 再进各分页卖东西。"), 4, 0, 1, 3)
         return box
 
     # ------------------------------------------------------------------
@@ -240,40 +241,32 @@ class BagTab(QWidget):
         g.addWidget(self.lbl_page_tab, 0, 1)
         g.addWidget(self.btn_page_tab, 0, 2)
 
-        self.btn_page_content = QPushButton("框选")
-        self.btn_page_content.setFixedWidth(72)
-        self.btn_page_content.clicked.connect(self._pick_page_content)
-        self.lbl_page_content = QLabel("未设置")
-        self.lbl_page_content.setObjectName("muted")
-        g.addWidget(QLabel("内容识别区域"), 1, 0)
-        g.addWidget(self.lbl_page_content, 1, 1)
-        g.addWidget(self.btn_page_content, 1, 2)
+        self.btn_page_empty = QPushButton("框选")
+        self.btn_page_empty.setFixedWidth(72)
+        self.btn_page_empty.clicked.connect(self._pick_page_empty)
+        self.lbl_page_empty = QLabel("未设置")
+        self.lbl_page_empty.setObjectName("muted")
+        g.addWidget(QLabel("空格子采样"), 1, 0)
+        g.addWidget(self.lbl_page_empty, 1, 1)
+        g.addWidget(self.btn_page_empty, 1, 2)
 
-        g.addWidget(QLabel("内容占比低于"), 2, 0)
+        g.addWidget(QLabel("连续"), 2, 0)
         row_min = QHBoxLayout()
-        self.spin_content_min = QDoubleSpinBox()
-        self.spin_content_min.setRange(0.0, 0.9)
-        self.spin_content_min.setSingleStep(0.01)
-        self.spin_content_min.setDecimals(2)
-        self.spin_content_min.setValue(0.05)
-        self.spin_content_min.setFixedWidth(80)
-        self.spin_content_min.valueChanged.connect(self._on_content_min)
-        row_min.addWidget(self.spin_content_min)
-        row_min.addWidget(QLabel("算「空」；连续"))
         self.spin_empty_hits = QSpinBox()
         self.spin_empty_hits.setRange(1, 10)
-        self.spin_empty_hits.setValue(2)
+        self.spin_empty_hits.setValue(1)
         self.spin_empty_hits.setFixedWidth(60)
         self.spin_empty_hits.valueChanged.connect(self._on_empty_hits)
         row_min.addWidget(self.spin_empty_hits)
-        row_min.addWidget(QLabel("次为空 → 这一页清空，停止"))
+        row_min.addWidget(QLabel("轮一个都没卖出去 → 这一页算清空，停止"))
         row_min.addStretch(1)
         g.addLayout(row_min, 2, 1, 1, 2)
         v.addLayout(g)
 
         v.addWidget(_hint(
-            "内容识别区域：框住这一页「材料列表」那块（有没有东西一眼能看出来）。"
-            "框了它就会「卖到没东西自动停」；不框就只按格子列表走一遍。"))
+            "空格子采样：在这一页上框住「一个空格子」（把格子内部框满）。"
+            "程序会拿它和每个格子点位比：像空格子就跳过，不右键；"
+            "一整轮都没卖出东西就认为这页清空了。"))
 
         self.list_slots = QListWidget()
         self.list_slots.setFixedHeight(120)
@@ -318,18 +311,6 @@ class BagTab(QWidget):
             lambda: self._set_value("keys", "open_bag",
                                     self.edit_key.text().strip() or "b"))
         g.addWidget(self.edit_key, 0, 1)
-
-        g.addWidget(QLabel("出售按键"), 1, 0)
-        self.edit_sell = QLineEdit("")
-        self.edit_sell.setFixedWidth(80)
-        self.edit_sell.setPlaceholderText("留空=不按")
-        self.edit_sell.setToolTip(
-            "右键材料后按一下这个键（有些游戏卖东西是按键，不是点确定）。"
-            "留空就不按；和「确定」可以只配一个，也可以都配。")
-        self.edit_sell.editingFinished.connect(
-            lambda: self._set_value("keys", "sell",
-                                    self.edit_sell.text().strip()))
-        g.addWidget(self.edit_sell, 1, 1)
 
         def dspin(row, col, text, key, low, high, step=0.1, suffix=" 秒"):
             g.addWidget(QLabel(text), row, col)
@@ -529,14 +510,15 @@ class BagTab(QWidget):
             tab = page.get("tab_pt")
             self.lbl_page_tab.setText(
                 f"{tab[0]:.3f}, {tab[1]:.3f}" if tab else "未设置")
-            roi = page.get("content_roi")
-            self.lbl_page_content.setText(
-                f"{roi[0]:.3f}, {roi[1]:.3f}, {roi[2]:.3f}, {roi[3]:.3f}"
-                if roi else "未设置（不判空）")
-            self.spin_content_min.setValue(
-                float(page.get("content_min", 0.05) or 0.0))
+            empty = page.get("empty") or {}
+            roi = empty.get("roi")
+            has_sig = bool(empty.get("sig"))
+            self.lbl_page_empty.setText(
+                (f"已采样 {roi[2]:.3f}x{roi[3]:.3f}" if roi and has_sig
+                 else ("只有区域没有采样（重新框一次）" if roi else "未设置"))
+            )
             self.spin_empty_hits.setValue(
-                int(page.get("empty_hits", 2) or 2))
+                int(page.get("empty_hits", 1) or 1))
             self.list_slots.clear()
             for i, pt in enumerate(page.get("slots") or [], 1):
                 try:
@@ -589,12 +571,6 @@ class BagTab(QWidget):
         self._refresh_pages_combo()
         self._load_page_ui()
         self._log(f"已删除分页：{name}")
-
-    def _on_content_min(self, value: float) -> None:
-        if self._loading:
-            return
-        self._current_page()["content_min"] = round(float(value), 3)
-        self._save()
 
     def _on_empty_hits(self, value: int) -> None:
         if self._loading:
@@ -657,23 +633,31 @@ class BagTab(QWidget):
         self._load_page_ui()
         self._log(f"[{page.get('name')}] 分页标签 → {pt[0]:.3f}, {pt[1]:.3f}")
 
-    def _pick_page_content(self) -> None:
+    def _pick_page_empty(self) -> None:
+        """框一个空格子当“空”的样板。"""
         hwnd = self._hwnd()
         if not hwnd:
             QMessageBox.warning(self, "没有绑定窗口",
                                 "请先到「单开挂机」页绑定游戏窗口。")
             return
         page = self._current_page()
-        roi = pick_roi_only(
-            self, hwnd, page.get("content_roi"), "内容识别区域",
-            "框住这一页的材料列表区域：有材料时里面花花绿绿，卖光后基本是底色。"
-            "程序靠“内容占比”判断这一页是不是清空了。")
-        if roi is None:
+        spec = pick_anchor(
+            self, hwnd, page.get("empty"), f"空格子采样：{page.get('name')}",
+            "把这一页的背包打开，框住**一个空格子**（把格子内部框满、别带到旁边的格子）。"
+            "程序会拿它和每个格子点位比：像空格子就跳过不右键。")
+        if spec is None:
             return
-        page["content_roi"] = roi
+        sim = float(page.get("empty", {}).get("sim", 0.90) or 0.90)
+        page["empty"] = {"roi": spec["roi"], "grid": spec.get("grid", 12),
+                         "sig": spec.get("sig") or [], "sim": sim}
+        if not page["empty"]["sig"]:
+            QMessageBox.warning(self, "采样失败",
+                                "没取到特征，重新框一次（框小一点、只框格子内部）")
+            return
         self._save()
         self._load_page_ui()
-        self._log(f"[{page.get('name')}] 内容区域 → {roi}")
+        self._log(f"[{page.get('name')}] 空格子采样已记录"
+                  f"（{len(page['empty']['sig'])} 个特征值）")
 
     def _add_slot(self) -> None:
         hwnd = self._hwnd()
@@ -974,7 +958,6 @@ class BagTab(QWidget):
             keys = p.get("keys") or {}
             tm = p.get("time") or {}
             self.edit_key.setText(str(keys.get("open_bag") or "b"))
-            self.edit_sell.setText(str(keys.get("sell") or ""))
             self.spin_buffer.setValue(float(tm.get("buffer", 1.0)))
             self.spin_open_wait.setValue(float(tm.get("open_wait", 3.0)))
             self.spin_confirm_wait.setValue(float(tm.get("confirm_wait", 1.0)))

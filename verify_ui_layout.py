@@ -321,8 +321,10 @@ if bag_tab is not None:
           bag_tab.combo_page.count() >= 1
           and hasattr(bag_tab, "_add_page")
           and hasattr(bag_tab, "_del_page"))
-    check("清理背包：有出售按键输入框",
-          hasattr(bag_tab, "edit_sell"))
+    check("清理背包：有售出点位标定 + 空格子采样按钮",
+          "sell" in bag_tab._pt_labels
+          and hasattr(bag_tab, "_pick_page_empty")
+          and not hasattr(bag_tab, "edit_sell"))
 
 
 

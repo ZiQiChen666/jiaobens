@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""清理背包（可多分页）：
+"""清理背包（多分页 + 空格子采样判空）：
 
-    B 开背包 → 认出「背包界面」→ 点「杂货铺」（开商店）
-    → 对每个分页（材料 / 其他…）：
-         点这个分页的标签 → 依次：右键格子 → 按「出售按键」 → 点「确定」
-         （每步之间缓冲 1 秒）
-         每次点之前先看「这个分页的内容区域」：
-         **连续 N 次看不到内容 = 这一页清空了 → 换下一页 / 结束**
-    → 按 B 关背包
+    ① 先点「杂货铺」（打开商店）
+    ② 再按 B 打开背包（认出「背包界面」）
+    ③ 对每个分页（材料 / 其他…）：
+         点这个分页的标签
+         → 循环：
+              · 对每个格子：先和「空格子采样」比一下
+                    · 像空格子 → 跳过（不再右键）
+                    · 有东西   → 右键 → 点「确定」→ 点「售出」
+              · 这一轮一个都没卖出去 → 认为这一页清空了 → 停止
+       （每个步骤之间缓冲 1 秒）
+    ④ 按 B 关背包
 
-特点：
-    · 每个分页可以有自己的：标签点位、格子点位列表、内容识别区域、
-      内容阈值、连续空几次算清空；
-    · 「出售按键」和「确定」点位都可选，配了哪个就做哪个（都没配不让开跑）；
-    · 支持多开；步骤日志进 trace（和副本/跨图一样，能出诊断报告）。
+「空格子采样」：在某个分页上框住**一个空格子**（格子内部），程序就拿它当
+“空”的样板：每个格子点位都用同样大小的一块去比，像 → 空格子。
+这样整页卖空后会自动停，不会对着空格子一直点。
 
+支持多开；步骤日志进 trace（和副本/跨图一样，能出诊断报告）。
 配置存：<APPDATA>\\CreatureCuriosKeyer\\bag_profile.json
 """
 
@@ -42,32 +45,31 @@ DEFAULTS = {
     "block_input": True,
     "click_mode": "real",
     "keys": {
-        "open_bag": "b",       # 开/关背包
-        "sell": "",            # 出售按键（右键材料后按一下；留空=不按）
+        "open_bag": "b",
     },
     "bag": {
         "window": {"roi": None, "sig": [], "grid": 12, "sim": 0.85},
     },
     "pages": [
-        # 背包的分页（材料 / 装备 / 消耗品…），每一页一套标定
         {
             "name": "材料",
             "tab_pt": None,          # 这个分页的标签点位
-            "slots": [],             # 这个分页的材料格子（依次右键）
-            "content_roi": None,     # 内容识别区域（有没有东西）
-            "content_min": 0.05,     # 内容占比低于它算“空”
-            "empty_hits": 2,         # 连续几次算空 → 这一页清空
+            "slots": [],             # 这个分页的格子（依次右键）
+            # 空格子采样：框住一个空格子（格子内部），判“这个格子空不空”
+            "empty": {"roi": None, "sig": [], "grid": 12, "sim": 0.90},
+            "empty_hits": 1,         # 连续几轮“一个都没卖出去”算清空
         },
     ],
-    "page_index": 0,               # 界面上当前编辑/选中的分页
+    "page_index": 0,
     "points": {
-        "shop": None,              # 杂货铺（开商店）
-        "confirm": None,           # 「确定」按钮（右键后弹窗）
+        "shop": None,              # 杂货铺（先点它再开背包）
+        "confirm": None,           # 右键格子后弹窗里的「确定」
+        "sell": None,              # 「售出」按钮
     },
     "time": {
         "buffer": 1.0,             # 每步之间缓冲（秒）
         "open_wait": 3.0,          # 按 B 后等背包界面
-        "confirm_wait": 1.0,       # 点确定后等（0=用 buffer）
+        "confirm_wait": 1.0,       # 点售出后等
         "page_wait": 1.0,          # 点分页标签后等
         "slot_repeat": 1,          # 每个格子右键几次
         "close_bag": True,
@@ -90,7 +92,8 @@ def profile_path() -> str:
 
 def default_page(name: str = "") -> dict:
     return {"name": name or "新材料页", "tab_pt": None, "slots": [],
-            "content_roi": None, "content_min": 0.05, "empty_hits": 2}
+            "empty": {"roi": None, "sig": [], "grid": 12, "sim": 0.90},
+            "empty_hits": 1}
 
 
 def default_profile() -> dict:
@@ -123,50 +126,54 @@ def _norm_float(value, default: float, low: float = 0.0,
         return float(default)
 
 
+def _norm_spec(spec: dict, sim_default: float = 0.9) -> dict:
+    spec = spec if isinstance(spec, dict) else {}
+    sig = spec.get("sig") if isinstance(spec.get("sig"), list) else []
+    return {
+        "roi": _norm_roi(spec.get("roi")),
+        "grid": int(spec.get("grid", 12) or 12),
+        "sig": [float(v) for v in sig if isinstance(v, (int, float))],
+        "sim": _norm_float(spec.get("sim", sim_default), sim_default, 0.3, 1.0),
+    }
+
+
 def normalize(profile: dict) -> dict:
-    """补齐/校验；老版本（只有材料分页 + 平铺格子）自动升级成 pages。"""
+    """补齐/校验；老版本（材料分页 + 平铺格子 / 出售按键）自动升级。"""
     p = profile if isinstance(profile, dict) else {}
     p = df._merge(default_profile(), p)
 
     bag = p.get("bag") if isinstance(p.get("bag"), dict) else {}
     win = bag.get("window") if isinstance(bag.get("window"), dict) else {}
-    sig = win.get("sig") if isinstance(win.get("sig"), list) else []
-    bag["window"] = {
-        "roi": _norm_roi(win.get("roi")),
-        "grid": int(win.get("grid", 12) or 12),
-        "sig": [float(v) for v in sig if isinstance(v, (int, float))],
-        "sim": _norm_float(win.get("sim", 0.85), 0.85, 0.3, 1.0),
-    }
+    bag["window"] = _norm_spec(win, 0.85)
     p["bag"] = bag
 
     keys = p.get("keys") if isinstance(p.get("keys"), dict) else {}
-    p["keys"] = {
-        "open_bag": str(keys.get("open_bag") or "b").strip() or "b",
-        "sell": str(keys.get("sell") or "").strip(),
-    }
+    p["keys"] = {"open_bag": str(keys.get("open_bag") or "b").strip() or "b"}
 
-    # ---- 分页 ----
     pages_in = p.get("pages")
     pages: list = []
     if isinstance(pages_in, list):
         for item in pages_in:
             if not isinstance(item, dict):
                 continue
+            try:
+                hits = int(item.get("empty_hits", 1))
+            except (TypeError, ValueError):
+                hits = 1
             page = {
                 "name": str(item.get("name") or f"分页{len(pages) + 1}").strip()
                         or f"分页{len(pages) + 1}",
                 "tab_pt": _norm_point(item.get("tab_pt")),
                 "slots": [],
-                "content_roi": _norm_roi(item.get("content_roi")),
-                "content_min": _norm_float(item.get("content_min", 0.05), 0.05),
-                "empty_hits": max(1, min(10, int(item.get("empty_hits", 2) or 2))),
+                "empty": _norm_spec(item.get("empty"), 0.90),
+                "empty_hits": max(1, min(10, hits)),
             }
             for s in (item.get("slots") or []):
                 pt = _norm_point(s)
                 if pt:
                     page["slots"].append(pt)
             pages.append(page)
-    # 老版本升级：points.material_tab / slots 平铺
+    # 老版本升级：points.material_tab / 平铺 slots
     old_tab = _norm_point((p.get("points") or {}).get("material_tab"))
     old_slots = []
     for s in (p.get("slots") or []):
@@ -189,7 +196,8 @@ def normalize(profile: dict) -> dict:
 
     pts = p.get("points") if isinstance(p.get("points"), dict) else {}
     p["points"] = {"shop": _norm_point(pts.get("shop")),
-                   "confirm": _norm_point(pts.get("confirm"))}
+                   "confirm": _norm_point(pts.get("confirm")),
+                   "sell": _norm_point(pts.get("sell"))}
 
     tm = p.get("time") if isinstance(p.get("time"), dict) else {}
     for key, default in (("buffer", 1.0), ("open_wait", 3.0),
@@ -213,7 +221,6 @@ def normalize(profile: dict) -> dict:
     p["input_mode"] = str(p.get("input_mode") or "hybrid")
     p["allow_grab"] = bool(p.get("allow_grab", False))
     p["block_input"] = bool(p.get("block_input", True))
-    # 旧字段留着不碍事（老存档里可能有），用不到了
     p.pop("slots", None)
     if isinstance(p.get("points"), dict):
         p["points"].pop("material_tab", None)
@@ -249,11 +256,11 @@ def save_profile(profile: dict, path: Optional[str] = None) -> str:
     return path
 
 
-def ready_pages(profile: dict) -> list[dict]:
-    """真正能跑的分页：有标签点位 + 至少一个格子。"""
-    p = normalize(profile)
-    return [pg for pg in p.get("pages") or []
-            if pg.get("tab_pt") and pg.get("slots")]
+def page_ready(page: dict) -> bool:
+    empty = (page or {}).get("empty") or {}
+    return bool((page or {}).get("tab_pt")
+                and (page or {}).get("slots")
+                and empty.get("roi") and empty.get("sig"))
 
 
 def missing_items(profile: dict) -> list[str]:
@@ -262,11 +269,9 @@ def missing_items(profile: dict) -> list[str]:
     out: list[str] = []
     if not ((p.get("bag") or {}).get("window") or {}).get("roi"):
         out.append("背包界面识别区域")
-    if not (p.get("points") or {}).get("shop"):
-        out.append("点位「杂货铺」")
-    if not (p.get("points") or {}).get("confirm") \
-            and not (p.get("keys") or {}).get("sell"):
-        out.append("「确定」点位或「出售按键」至少要有一个（不然卖不掉）")
+    for key, name in (("shop", "杂货铺"), ("confirm", "确定"), ("sell", "售出")):
+        if not (p.get("points") or {}).get(key):
+            out.append(f"点位「{name}」")
     pages = p.get("pages") or []
     if not pages:
         out.append("至少一个分页")
@@ -276,8 +281,9 @@ def missing_items(profile: dict) -> list[str]:
             out.append(f"「{name}」的标签点位")
         if not pg.get("slots"):
             out.append(f"「{name}」至少一个格子点位")
-    if not ready_pages(p):
-        out.append("能跑的分页（标签点位 + 格子）")
+        empty = pg.get("empty") or {}
+        if not (empty.get("roi") and empty.get("sig")):
+            out.append(f"「{name}」的空格子采样（框一个空格子）")
     return out
 
 
@@ -308,9 +314,6 @@ class BagRunner(df.DungeonRunner):
     def bag_key(self) -> str:
         return str((self.p.get("keys") or {}).get("open_bag") or "b").strip() or "b"
 
-    def sell_key(self) -> str:
-        return str((self.p.get("keys") or {}).get("sell") or "").strip()
-
     def point(self, key: str):
         return (self.p.get("points") or {}).get(key)
 
@@ -334,19 +337,28 @@ class BagRunner(df.DungeonRunner):
         fr = self.grab() if frame is None else frame
         return self.anchor_visible(spec, fr)
 
-    def page_ink(self, page: dict) -> Optional[float]:
-        """这个分页「内容区域」现在有多少东西（0~1）；没框返回 None。"""
-        roi = (page or {}).get("content_roi")
-        if not roi:
+    def slot_is_empty(self, page: dict, slot) -> Optional[bool]:
+        """这个格子现在像不像「空格子采样」。没标采样返回 None。"""
+        empty = (page or {}).get("empty") or {}
+        roi = empty.get("roi")
+        sig = empty.get("sig") or []
+        if not roi or not sig:
             return None
+        rw, rh = float(roi[2]), float(roi[3])
+        px = float(slot[0]) - rw / 2.0
+        py = float(slot[1]) - rh / 2.0
+        px = max(0.0, min(max(0.0, 1.0 - rw), px))
+        py = max(0.0, min(max(0.0, 1.0 - rh), py))
         fr = self.grab()
         if fr is None:
             return None
         try:
-            patch = df.crop_norm(fr, roi)
+            patch = df.crop_norm(fr, (px, py, rw, rh))
             if patch is None or patch.size == 0:
                 return None
-            return float(df.ink_ratio(patch))
+            cur = df.signature(patch, int(empty.get("grid", 12) or 12))
+            sim = df.similarity(cur, sig, 18.0)
+            return sim >= float(empty.get("sim", 0.90) or 0.90)
         except Exception:
             return None
 
@@ -396,9 +408,9 @@ class BagRunner(df.DungeonRunner):
 
     def _sell_one(self, slot, page_name: str, idx: int, total: int,
                   rep: int, repeat: int) -> bool:
-        """右键一个格子 → 按出售键 → 点确定。"""
-        sell_key = self.sell_key()
+        """右键格子 → 点「确定」→ 点「售出」。"""
         confirm_pt = self.point("confirm")
+        sell_pt = self.point("sell")
         confirm_wait = self.tm("confirm_wait", 1.0) or self.tm("buffer", 1.0)
         tag = f"[{page_name}] 第 {idx}/{total} 个格子" + (
             f"（第 {rep}/{repeat} 次）" if repeat > 1 else "")
@@ -412,27 +424,28 @@ class BagRunner(df.DungeonRunner):
             self._fail_reason = "右键材料失败"
             return False
         self.game.sleep(max(0.0, self.tm("buffer", 1.0)))
-        if sell_key:
-            self.log(f"{tag}：按出售键「{sell_key}」")
-            self.game.tap(sell_key)
-            self.game.sleep(max(0.0, self.tm("buffer", 1.0)))
-        if confirm_pt:
-            self.log(f"{tag}：点「确定」")
-            if not self.game.click_norm(confirm_pt):
-                self.log(f"{tag}：点「确定」失败")
-                if st is not None:
-                    st.fail("点确定失败", **self.last_click_info)
-                self._fail_reason = "点确定失败"
-                return False
-            self.game.sleep(max(0.0, confirm_wait))
-        elif not sell_key:
-            self.log(f"{tag}：既没标确定也没配出售按键 → 右键后就这样")
+        self.log(f"{tag}：点「确定」")
+        if not self.game.click_norm(confirm_pt):
+            self.log(f"{tag}：点「确定」失败")
+            if st is not None:
+                st.fail("点确定失败", **self.last_click_info)
+            self._fail_reason = "点确定失败"
+            return False
+        self.game.sleep(max(0.0, self.tm("buffer", 1.0)))
+        self.log(f"{tag}：点「售出」")
+        if not self.game.click_norm(sell_pt):
+            self.log(f"{tag}：点「售出」失败")
+            if st is not None:
+                st.fail("点售出失败", **self.last_click_info)
+            self._fail_reason = "点售出失败"
+            return False
+        self.game.sleep(max(0.0, confirm_wait))
         if st is not None:
-            st.ok(出售键=sell_key or "无", 确定=bool(confirm_pt))
+            st.ok()
         return True
 
     def _clean_page(self, page: dict) -> bool:
-        """清一个分页：点标签 → 来回右键，直到「内容区域」连续几次为空。"""
+        """清一个分页：点标签 → 来回卖，直到一整轮一个都没卖出去。"""
         name = str(page.get("name") or "分页")
         tab = page.get("tab_pt")
         slots = [s for s in (page.get("slots") or [])
@@ -452,42 +465,28 @@ class BagRunner(df.DungeonRunner):
         if page_wait > 0:
             self.game.sleep(page_wait)
 
-        has_content_roi = bool(page.get("content_roi"))
-        content_min = float(page.get("content_min", 0.05) or 0.0)
-        need_empty = max(1, int(page.get("empty_hits", 2) or 2))
-        empty_hits = 0
+        need_empty = max(1, int(page.get("empty_hits", 1) or 1))
         repeat = max(1, int((self.p.get("time") or {}).get("slot_repeat", 1) or 1))
         max_rounds = max(1, int((self.p.get("time") or {}).get("max_rounds", 50) or 50))
         sold = 0
         rounds = 0
-        stop_page = False
+        empty_rounds = 0
         while not self._stopping():
             rounds += 1
             if rounds > max_rounds:
                 self.log(f"[{name}] 已经来回 {max_rounds} 轮还没清完 → 先停这一页"
-                         "（可能内容区域没框对，或者有卖不掉的东西）")
+                         "（可能空格子采样没框准，或者有卖不掉的东西）")
                 break
+            sold_this_round = 0
             for idx, slot in enumerate(slots, 1):
                 if self._stopping():
                     break
-                if has_content_roi:
-                    ink = self.page_ink(page)
-                    if ink is None:
-                        self.log(f"[{name}] 内容区域截图失败 → 这一轮不判断空不空")
-                    elif ink < content_min:
-                        empty_hits += 1
-                        self.log(f"[{name}] 内容区域占比 {ink:.3f} < {content_min:.2f}"
-                                 f" → 空（{empty_hits}/{need_empty}）")
-                        if empty_hits >= need_empty:
-                            self.log(f"[{name}] 连续 {need_empty} 次没内容 → "
-                                     "这一页清空了，停")
-                            stop_page = True
-                        # 看着是空的就先不卖（避免右键空格子），这一轮直接结束
-                        break
-                    else:
-                        empty_hits = 0
+                empty = self.slot_is_empty(page, slot)
+                if empty is True:
+                    self.log(f"[{name}] 第 {idx}/{len(slots)} 个格子像空格子 → 跳过")
+                    continue
                 for rep in range(1, repeat + 1):
-                    if self._stopping() or stop_page:
+                    if self._stopping():
                         break
                     if not self._sell_one(slot, name, idx, len(slots),
                                           rep, repeat):
@@ -495,19 +494,22 @@ class BagRunner(df.DungeonRunner):
                             st.fail(self._fail_reason or "卖格子失败")
                         return False
                     sold += 1
-                if stop_page:
+                    sold_this_round += 1
+            if sold_this_round <= 0:
+                empty_rounds += 1
+                self.log(f"[{name}] 这一轮一个都没卖出去"
+                         f"（{empty_rounds}/{need_empty}）→ 内容看起来清空了")
+                if empty_rounds >= need_empty:
+                    self.log(f"[{name}] 连续 {need_empty} 轮没东西可卖 → "
+                             "这一页清空，停")
                     break
-            if stop_page or self._stopping():
-                break
-            if not has_content_roi:
-                # 没框内容区域：格子列表只走一遍（老行为）
-                break
+            else:
+                empty_rounds = 0
         if st is not None:
             if self._stopping():
                 st.fail("已停止")
             else:
-                st.ok(卖出次数=sold, 轮数=rounds,
-                      判空=("按内容区域" if has_content_roi else "没框内容区域，只走一遍"))
+                st.ok(卖出次数=sold, 轮数=rounds)
         return not self._stopping()
 
     # ---- 主流程 ----
@@ -540,14 +542,8 @@ class BagRunner(df.DungeonRunner):
 
         self.log("=== 开始清理背包 ===")
         self.log("[环境] " + self.env_banner())
-        if not self._open_bag():
-            self._fail_reason = "没能打开背包"
-            return False
-        if self._stopping():
-            self._fail_reason = "已停止"
-            return False
 
-        # ① 杂货铺（打开商店）
+        # ① 先打开杂货铺
         st_shop = (self.trace.start("杂货铺") if self.trace is not None else None)
         if not self._click(self.point("shop"), "杂货铺"):
             if st_shop is not None:
@@ -557,23 +553,30 @@ class BagRunner(df.DungeonRunner):
         if st_shop is not None:
             st_shop.ok()
 
-        # ② 逐页清理
-        pages = [pg for pg in self.pages()
-                 if pg.get("tab_pt") and pg.get("slots")]
+        # ② 再打开背包
+        if not self._open_bag():
+            self._fail_reason = "没能打开背包"
+            return False
+        if self._stopping():
+            self._fail_reason = "已停止"
+            return False
+
+        # ③ 逐页清理
+        pages = [pg for pg in self.pages() if page_ready(pg)]
         if not pages:
-            self.log("没有能跑的分页（要标：分页标签点位 + 至少一个格子）")
+            self.log("没有能跑的分页（要标：标签点位 + 格子 + 空格子采样）")
             self._fail_reason = "没有能跑的分页"
             return False
         self.log(f"要清理 {len(pages)} 个分页："
                  + "、".join(str(pg.get("name")) for pg in pages))
-        total_sold = 0
         for page in pages:
             if self._stopping():
                 self._fail_reason = "已停止"
                 return False
             if not self._clean_page(page):
                 return False
-        # ③ 关背包
+
+        # ④ 关背包
         if bool((self.p.get("time") or {}).get("close_bag", True)):
             st_close = (self.trace.start("关背包") if self.trace is not None else None)
             self.log(f"按「{self.bag_key()}」关背包")
@@ -581,7 +584,7 @@ class BagRunner(df.DungeonRunner):
             self.game.sleep(max(0.0, self.tm("settle", 0.5)))
             if st_close is not None:
                 st_close.ok()
-        self.log(f"=== 清理完成：{len(pages)} 个分页都清过了 ===")
+        self.log(f"=== 清理完成：{len(pages)} 个分页 ===")
         if st is not None:
             st.metric(分页数=len(pages))
         return True
