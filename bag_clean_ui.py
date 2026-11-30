@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""「清理背包」分页
+"""「清理背包」分页（支持多个背包分页）
 
-    B 开背包 → 认出背包界面 → 点材料分页 → 点杂货铺
-    → 依次右键材料格子 → 点确定（每步缓冲 1 秒）→ 按 B 关背包
+    B 开背包 → 认出背包界面 → 点杂货铺
+    → 对每个分页：点分页标签 → 依次「右键格子 → 出售按键 → 确定」
+      每次点之前看「内容区域」：连续 N 次为空 = 这一页清空 → 换下一页
+    → 按 B 关背包
 
 标定/参数存：<APPDATA>\\CreatureCuriosKeyer\\bag_profile.json
 执行逻辑在 bag_clean.py，这一页只负责标定 + 参数 + 日志 + 多开。
@@ -19,7 +21,7 @@ import creature_curios_keyer as app
 import dungeon_flow as df
 import bag_clean as bc
 import dungeon_ui as dui
-from automation_ui import LIGHT_QSS, _hint, pick_anchor
+from automation_ui import LIGHT_QSS, _hint, pick_anchor, pick_roi_only
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -78,7 +80,6 @@ class BagThread(QThread):
             if self._stop.wait(self.start_delay):
                 self.done.emit(False)
                 return
-        runner = None
         try:
             game = df.WinGame(
                 self.hwnd, self.profile, log=self.line.emit, dry=self.dry,
@@ -102,7 +103,7 @@ class BagThread(QThread):
 # 页面
 # ---------------------------------------------------------------------------
 class BagTab(QWidget):
-    """清理背包：标定 + 一键清理（支持多开）。"""
+    """清理背包：多分页标定 + 一键清理（支持多开）。"""
 
     hotkey_start = Signal()
     hotkey_stop = Signal()
@@ -132,8 +133,8 @@ class BagTab(QWidget):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
         root.addWidget(self._build_header())
-        root.addWidget(self._build_points())
-        root.addWidget(self._build_slots())
+        root.addWidget(self._build_common())
+        root.addWidget(self._build_page())
         root.addWidget(self._build_params())
         root.addWidget(self._build_input())
         root.addWidget(self._build_multi())
@@ -145,10 +146,10 @@ class BagTab(QWidget):
         self._install_hotkeys()
 
     # ------------------------------------------------------------------
-    # 顶部
+    # 顶部 / 公共标定
     # ------------------------------------------------------------------
     def _build_header(self) -> QWidget:
-        box = QGroupBox("清理背包（B 开背包 → 材料分页 → 杂货铺 → 依次右键 → 确定）")
+        box = QGroupBox("清理背包（B 开背包 → 杂货铺 → 各分页依次右键 → 出售键/确定）")
         row = QHBoxLayout(box)
         self.lbl_window = QLabel("未绑定")
         self.lbl_window.setWordWrap(True)
@@ -159,11 +160,8 @@ class BagTab(QWidget):
         row.addWidget(btn)
         return box
 
-    # ------------------------------------------------------------------
-    # 标定：背包界面 + 三个点位
-    # ------------------------------------------------------------------
-    def _build_points(self) -> QWidget:
-        box = QGroupBox("标定（背包界面用「框选」，三个点位用「标点」）")
+    def _build_common(self) -> QWidget:
+        box = QGroupBox("公共标定（所有分页共用）")
         g = QGridLayout(box)
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
@@ -181,9 +179,8 @@ class BagTab(QWidget):
 
         self._pt_labels: dict[str, QLabel] = {}
         for row, (key, name, tip) in enumerate((
-                ("material_tab", "材料分页", "背包里「材料」那个分页标签的位置"),
                 ("shop", "杂货铺", "背包界面上打开「杂货铺/商店」的按钮位置"),
-                ("confirm", "确定按钮", "右键材料后弹窗里「确定」的位置"),
+                ("confirm", "确定按钮", "右键材料后弹窗里「确定」的位置（不点确定可留空）"),
         ), start=1):
             btn = QPushButton("标点")
             btn.setFixedWidth(72)
@@ -197,40 +194,110 @@ class BagTab(QWidget):
             self._pt_labels[key] = lbl
 
         g.addWidget(_hint(
-            "背包界面识别区域：把背包打开再框，框标题/边框这种固定不变的一小块。"
-            "标点：先让游戏停在对应画面，点「标点」在截图上点一下就行。"), 4, 0, 1, 3)
+            "背包界面识别区域：把背包打开再框标题/边框这种固定不变的一小块。"
+            "「确定」如果不用点（只按出售键）可以留空。"), 3, 0, 1, 3)
         return box
 
     # ------------------------------------------------------------------
-    # 材料格子列表
+    # 分页（下拉框）
     # ------------------------------------------------------------------
-    def _build_slots(self) -> QWidget:
-        box = QGroupBox("材料格子（依次右键 + 点确定；顺序就是列表顺序）")
+    def _build_page(self) -> QWidget:
+        box = QGroupBox("分页（清理其他页：新建一个分页，标它自己的标签/格子/内容区域）")
         v = QVBoxLayout(box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("当前分页"))
+        self.combo_page = QComboBox()
+        self.combo_page.setMinimumWidth(180)
+        self.combo_page.currentIndexChanged.connect(self._on_page_changed)
+        row.addWidget(self.combo_page)
+        btn_new = QPushButton("新建分页")
+        btn_new.clicked.connect(self._add_page)
+        btn_del = QPushButton("删除当前分页")
+        btn_del.clicked.connect(self._del_page)
+        row.addWidget(btn_new)
+        row.addWidget(btn_del)
+        row.addWidget(QLabel("名称"))
+        self.edit_page_name = QLineEdit()
+        self.edit_page_name.setFixedWidth(120)
+        self.edit_page_name.editingFinished.connect(self._on_page_name)
+        row.addWidget(self.edit_page_name)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        g = QGridLayout()
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(8)
+        g.setColumnMinimumWidth(0, 120)
+        g.setColumnStretch(1, 1)
+
+        self.btn_page_tab = QPushButton("标点")
+        self.btn_page_tab.setFixedWidth(72)
+        self.btn_page_tab.clicked.connect(self._pick_page_tab)
+        self.lbl_page_tab = QLabel("未设置")
+        self.lbl_page_tab.setObjectName("muted")
+        g.addWidget(QLabel("分页标签点位"), 0, 0)
+        g.addWidget(self.lbl_page_tab, 0, 1)
+        g.addWidget(self.btn_page_tab, 0, 2)
+
+        self.btn_page_content = QPushButton("框选")
+        self.btn_page_content.setFixedWidth(72)
+        self.btn_page_content.clicked.connect(self._pick_page_content)
+        self.lbl_page_content = QLabel("未设置")
+        self.lbl_page_content.setObjectName("muted")
+        g.addWidget(QLabel("内容识别区域"), 1, 0)
+        g.addWidget(self.lbl_page_content, 1, 1)
+        g.addWidget(self.btn_page_content, 1, 2)
+
+        g.addWidget(QLabel("内容占比低于"), 2, 0)
+        row_min = QHBoxLayout()
+        self.spin_content_min = QDoubleSpinBox()
+        self.spin_content_min.setRange(0.0, 0.9)
+        self.spin_content_min.setSingleStep(0.01)
+        self.spin_content_min.setDecimals(2)
+        self.spin_content_min.setValue(0.05)
+        self.spin_content_min.setFixedWidth(80)
+        self.spin_content_min.valueChanged.connect(self._on_content_min)
+        row_min.addWidget(self.spin_content_min)
+        row_min.addWidget(QLabel("算「空」；连续"))
+        self.spin_empty_hits = QSpinBox()
+        self.spin_empty_hits.setRange(1, 10)
+        self.spin_empty_hits.setValue(2)
+        self.spin_empty_hits.setFixedWidth(60)
+        self.spin_empty_hits.valueChanged.connect(self._on_empty_hits)
+        row_min.addWidget(self.spin_empty_hits)
+        row_min.addWidget(QLabel("次为空 → 这一页清空，停止"))
+        row_min.addStretch(1)
+        g.addLayout(row_min, 2, 1, 1, 2)
+        v.addLayout(g)
+
+        v.addWidget(_hint(
+            "内容识别区域：框住这一页「材料列表」那块（有没有东西一眼能看出来）。"
+            "框了它就会「卖到没东西自动停」；不框就只按格子列表走一遍。"))
+
         self.list_slots = QListWidget()
-        self.list_slots.setFixedHeight(130)
+        self.list_slots.setFixedHeight(120)
         self.list_slots.setSelectionMode(
             QListWidget.SelectionMode.ExtendedSelection)
         v.addWidget(self.list_slots)
 
-        row = QHBoxLayout()
+        row2 = QHBoxLayout()
         btn_add = QPushButton("添加格子（在截图上点）")
         btn_add.clicked.connect(self._add_slot)
-        btn_del = QPushButton("删除选中")
-        btn_del.clicked.connect(self._del_slots)
+        btn_del2 = QPushButton("删除选中")
+        btn_del2.clicked.connect(self._del_slots)
         btn_up = QPushButton("上移")
         btn_up.clicked.connect(lambda: self._move_slot(-1))
         btn_down = QPushButton("下移")
         btn_down.clicked.connect(lambda: self._move_slot(1))
         btn_clear = QPushButton("清空")
         btn_clear.clicked.connect(self._clear_slots)
-        for b in (btn_add, btn_del, btn_up, btn_down, btn_clear):
-            row.addWidget(b)
-        row.addStretch(1)
-        v.addLayout(row)
+        for b in (btn_add, btn_del2, btn_up, btn_down, btn_clear):
+            row2.addWidget(b)
+        row2.addStretch(1)
+        v.addLayout(row2)
         v.addWidget(_hint(
-            "每个格子会被「右键 → 等缓冲 → 点确定」。顺序不对就上移/下移。"
-            "一个格子要卖多次就把「每个格子右键次数」调大。"))
+            "格子顺序就是右键顺序；可以只标几个常用格子，靠「内容区域判空」反复卖到空。"))
         return box
 
     # ------------------------------------------------------------------
@@ -242,7 +309,7 @@ class BagTab(QWidget):
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(8)
         g.setColumnMinimumWidth(0, 120)
-        g.setColumnStretch(4, 1)
+        g.setColumnStretch(5, 1)
 
         g.addWidget(QLabel("开背包键"), 0, 0)
         self.edit_key = QLineEdit("b")
@@ -251,6 +318,18 @@ class BagTab(QWidget):
             lambda: self._set_value("keys", "open_bag",
                                     self.edit_key.text().strip() or "b"))
         g.addWidget(self.edit_key, 0, 1)
+
+        g.addWidget(QLabel("出售按键"), 1, 0)
+        self.edit_sell = QLineEdit("")
+        self.edit_sell.setFixedWidth(80)
+        self.edit_sell.setPlaceholderText("留空=不按")
+        self.edit_sell.setToolTip(
+            "右键材料后按一下这个键（有些游戏卖东西是按键，不是点确定）。"
+            "留空就不按；和「确定」可以只配一个，也可以都配。")
+        self.edit_sell.editingFinished.connect(
+            lambda: self._set_value("keys", "sell",
+                                    self.edit_sell.text().strip()))
+        g.addWidget(self.edit_sell, 1, 1)
 
         def dspin(row, col, text, key, low, high, step=0.1, suffix=" 秒"):
             g.addWidget(QLabel(text), row, col)
@@ -265,19 +344,30 @@ class BagTab(QWidget):
             g.addWidget(sp, row, col + 1)
             return sp
 
-        self.spin_buffer = dspin(1, 0, "每步缓冲", "buffer", 0.0, 10.0)
-        self.spin_open_wait = dspin(1, 2, "按B后等", "open_wait", 0.5, 30.0)
-        self.spin_confirm_wait = dspin(2, 0, "点确定后等", "confirm_wait", 0.0, 10.0)
+        self.spin_buffer = dspin(0, 2, "每步缓冲", "buffer", 0.0, 10.0)
+        self.spin_open_wait = dspin(0, 4, "按B后等", "open_wait", 0.5, 30.0)
+        self.spin_confirm_wait = dspin(1, 2, "点确定后等", "confirm_wait", 0.0, 10.0)
+        self.spin_page_wait = dspin(1, 4, "点分页后等", "page_wait", 0.0, 10.0)
         self.spin_settle = dspin(2, 2, "关背包后等", "settle", 0.0, 10.0)
 
-        g.addWidget(QLabel("每个格子右键"), 3, 0)
+        g.addWidget(QLabel("每个格子右键"), 2, 4)
         self.spin_repeat = QSpinBox()
         self.spin_repeat.setRange(1, 99)
         self.spin_repeat.setFixedWidth(70)
         self.spin_repeat.setSuffix(" 次")
         self.spin_repeat.valueChanged.connect(
             lambda v: self._set_value("time", "slot_repeat", int(v)))
-        g.addWidget(self.spin_repeat, 3, 1)
+        g.addWidget(self.spin_repeat, 2, 5)
+
+        g.addWidget(QLabel("一页最多来回"), 3, 0)
+        self.spin_max_rounds = QSpinBox()
+        self.spin_max_rounds.setRange(1, 999)
+        self.spin_max_rounds.setFixedWidth(80)
+        self.spin_max_rounds.setSuffix(" 轮")
+        self.spin_max_rounds.setToolTip("防止内容区域没框对时无限重复；默认 50 轮")
+        self.spin_max_rounds.valueChanged.connect(
+            lambda v: self._set_value("time", "max_rounds", int(v)))
+        g.addWidget(self.spin_max_rounds, 3, 1)
 
         self.chk_close = QCheckBox("做完按 B 关背包")
         self.chk_close.toggled.connect(
@@ -304,8 +394,7 @@ class BagTab(QWidget):
         self.combo_mode.setMinimumWidth(300)
         self.combo_mode.currentIndexChanged.connect(
             lambda: self._set_value(
-                "input_mode", None, self.combo_mode.currentData() or "hybrid")
-        )
+                "input_mode", None, self.combo_mode.currentData() or "hybrid"))
         row.addWidget(self.combo_mode)
         row.addStretch(1)
         g.addLayout(row, 0, 0, 1, 3)
@@ -323,7 +412,7 @@ class BagTab(QWidget):
         return box
 
     # ------------------------------------------------------------------
-    # 多开
+    # 多开 / 运行
     # ------------------------------------------------------------------
     def _build_multi(self) -> QWidget:
         box = QGroupBox("多开（每行一个窗口，各跑各的，共用同一套标定）")
@@ -364,9 +453,6 @@ class BagTab(QWidget):
         g.addLayout(row, SLOT_COUNT, 0, 1, 5)
         return box
 
-    # ------------------------------------------------------------------
-    # 运行
-    # ------------------------------------------------------------------
     def _build_run(self) -> QWidget:
         box = QGroupBox("运行（F8 开始 / F9 停止，本页在选中时生效）")
         lay = QVBoxLayout(box)
@@ -403,6 +489,120 @@ class BagTab(QWidget):
         return box
 
     # ------------------------------------------------------------------
+    # 分页读写
+    # ------------------------------------------------------------------
+    def _pages(self) -> list:
+        pages = self.profile.setdefault("pages", [])
+        if not pages:
+            pages.append(bc.default_page("材料"))
+        return pages
+
+    def _page_index(self) -> int:
+        try:
+            idx = int(self.profile.get("page_index", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        return max(0, min(idx, len(self._pages()) - 1))
+
+    def _current_page(self) -> dict:
+        return self._pages()[self._page_index()]
+
+    def _refresh_pages_combo(self, select: Optional[int] = None) -> None:
+        pages = self._pages()
+        idx = self._page_index() if select is None else select
+        self._loading = True
+        try:
+            self.combo_page.clear()
+            for i, pg in enumerate(pages, 1):
+                self.combo_page.addItem(
+                    f"{i}. {pg.get('name') or f'分页{i}'}", i - 1)
+            self.combo_page.setCurrentIndex(max(0, min(idx, len(pages) - 1)))
+        finally:
+            self._loading = False
+
+    def _load_page_ui(self) -> None:
+        """把“当前分页”的标定/参数显示到控件里。"""
+        page = self._current_page()
+        self._loading = True
+        try:
+            self.edit_page_name.setText(str(page.get("name") or ""))
+            tab = page.get("tab_pt")
+            self.lbl_page_tab.setText(
+                f"{tab[0]:.3f}, {tab[1]:.3f}" if tab else "未设置")
+            roi = page.get("content_roi")
+            self.lbl_page_content.setText(
+                f"{roi[0]:.3f}, {roi[1]:.3f}, {roi[2]:.3f}, {roi[3]:.3f}"
+                if roi else "未设置（不判空）")
+            self.spin_content_min.setValue(
+                float(page.get("content_min", 0.05) or 0.0))
+            self.spin_empty_hits.setValue(
+                int(page.get("empty_hits", 2) or 2))
+            self.list_slots.clear()
+            for i, pt in enumerate(page.get("slots") or [], 1):
+                try:
+                    self.list_slots.addItem(
+                        f"#{i}  ({float(pt[0]):.3f}, {float(pt[1]):.3f})")
+                except (TypeError, ValueError, IndexError):
+                    continue
+        finally:
+            self._loading = False
+
+    def _on_page_changed(self, index: int) -> None:
+        if self._loading or index < 0:
+            return
+        self.profile["page_index"] = int(index)
+        self._save()
+        self._load_page_ui()
+
+    def _on_page_name(self) -> None:
+        if self._loading:
+            return
+        name = self.edit_page_name.text().strip() or "未命名"
+        self._current_page()["name"] = name
+        self._save()
+        self._refresh_pages_combo()
+
+    def _add_page(self) -> None:
+        pages = self._pages()
+        page = bc.default_page(f"分页{len(pages) + 1}")
+        pages.append(page)
+        self.profile["page_index"] = len(pages) - 1
+        self._save()
+        self._refresh_pages_combo(select=len(pages) - 1)
+        self._load_page_ui()
+        self._log(f"新建分页：{page['name']}（标它的标签点位 + 格子 + 内容区域）")
+
+    def _del_page(self) -> None:
+        pages = self._pages()
+        if len(pages) <= 1:
+            self._log("至少留一个分页")
+            return
+        idx = self._page_index()
+        name = pages[idx].get("name")
+        if QMessageBox.question(
+                self, "删除分页", f"确定删除分页「{name}」？（它的格子和标签一起删）"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        pages.pop(idx)
+        self.profile["page_index"] = max(0, min(idx, len(pages) - 1))
+        self._save()
+        self._refresh_pages_combo()
+        self._load_page_ui()
+        self._log(f"已删除分页：{name}")
+
+    def _on_content_min(self, value: float) -> None:
+        if self._loading:
+            return
+        self._current_page()["content_min"] = round(float(value), 3)
+        self._save()
+
+    def _on_empty_hits(self, value: int) -> None:
+        if self._loading:
+            return
+        self._current_page()["empty_hits"] = int(value)
+        self._save()
+
+    # ------------------------------------------------------------------
     # 标定动作
     # ------------------------------------------------------------------
     def _pick_bag(self) -> None:
@@ -430,7 +630,7 @@ class BagTab(QWidget):
             return
         pt = dui.pick_point(
             self, hwnd, f"标定：{name}",
-            tip + "（在截图上点一下那个位置；先让游戏停在能看到的画面）",
+            tip + "（在截图上点一下那个位置；先让游戏停在能看到它的画面）",
             None, (self.profile.get("points") or {}).get(key))
         if not pt:
             return
@@ -439,23 +639,60 @@ class BagTab(QWidget):
         self._refresh_labels()
         self._log(f"已设置：{name} → {pt[0]:.3f}, {pt[1]:.3f}")
 
+    def _pick_page_tab(self) -> None:
+        hwnd = self._hwnd()
+        if not hwnd:
+            QMessageBox.warning(self, "没有绑定窗口",
+                                "请先到「单开挂机」页绑定游戏窗口。")
+            return
+        page = self._current_page()
+        pt = dui.pick_point(
+            self, hwnd, f"标定：{page.get('name')} 的分页标签",
+            "在背包上点一下这个分页（材料/装备/…）的标签位置。",
+            None, page.get("tab_pt"))
+        if not pt:
+            return
+        page["tab_pt"] = pt
+        self._save()
+        self._load_page_ui()
+        self._log(f"[{page.get('name')}] 分页标签 → {pt[0]:.3f}, {pt[1]:.3f}")
+
+    def _pick_page_content(self) -> None:
+        hwnd = self._hwnd()
+        if not hwnd:
+            QMessageBox.warning(self, "没有绑定窗口",
+                                "请先到「单开挂机」页绑定游戏窗口。")
+            return
+        page = self._current_page()
+        roi = pick_roi_only(
+            self, hwnd, page.get("content_roi"), "内容识别区域",
+            "框住这一页的材料列表区域：有材料时里面花花绿绿，卖光后基本是底色。"
+            "程序靠“内容占比”判断这一页是不是清空了。")
+        if roi is None:
+            return
+        page["content_roi"] = roi
+        self._save()
+        self._load_page_ui()
+        self._log(f"[{page.get('name')}] 内容区域 → {roi}")
+
     def _add_slot(self) -> None:
         hwnd = self._hwnd()
         if not hwnd:
             QMessageBox.warning(self, "没有绑定窗口",
                                 "请先到「单开挂机」页绑定游戏窗口。")
             return
+        page = self._current_page()
         pt = dui.pick_point(
-            self, hwnd, "添加材料格子",
-            "在截图上的材料格子上点一下（要右键的那个位置）；可以连续添加多个。",
+            self, hwnd, f"添加格子：{page.get('name')}",
+            "在这一页的材料格子上点一下（要右键的那个位置）；可以连续添加多个。",
             None, None)
         if not pt:
             return
-        self.profile.setdefault("slots", []).append(pt)
+        page.setdefault("slots", []).append(pt)
         self._save()
-        self._refresh_labels()
-        self._log(f"已添加材料格子：{pt[0]:.3f}, {pt[1]:.3f}"
-                  f"（共 {len(self.profile['slots'])} 个）")
+        self._load_page_ui()
+        self._log(f"[{page.get('name')}] 添加格子 {pt[0]:.3f}, {pt[1]:.3f}"
+                  f"（共 {len(page['slots'])} 个）")
 
     def _del_slots(self) -> None:
         rows = sorted((i.row() for i in self.list_slots.selectedIndexes()),
@@ -463,12 +700,13 @@ class BagTab(QWidget):
         if not rows:
             self._log("先选中要删的格子")
             return
-        slots = self.profile.get("slots") or []
+        page = self._current_page()
+        slots = page.setdefault("slots", [])
         for r in rows:
             if 0 <= r < len(slots):
                 slots.pop(r)
         self._save()
-        self._refresh_labels()
+        self._load_page_ui()
         self._log(f"已删除 {len(rows)} 个格子（还剩 {len(slots)} 个）")
 
     def _move_slot(self, delta: int) -> None:
@@ -476,27 +714,28 @@ class BagTab(QWidget):
         if len(sel) != 1:
             self._log("上移/下移请只选一个")
             return
-        src = sel[0]
-        dst = src + delta
-        slots = self.profile.get("slots") or []
+        page = self._current_page()
+        slots = page.setdefault("slots", [])
+        src, dst = sel[0], sel[0] + delta
         if not (0 <= src < len(slots) and 0 <= dst < len(slots)):
             return
         slots[src], slots[dst] = slots[dst], slots[src]
         self._save()
-        self._refresh_labels()
+        self._load_page_ui()
         self.list_slots.setCurrentRow(dst)
 
     def _clear_slots(self) -> None:
-        if not (self.profile.get("slots") or []):
+        page = self._current_page()
+        if not (page.get("slots") or []):
             return
         if QMessageBox.question(
-                self, "清空", "确定清空所有材料格子点位？"
+                self, "清空", f"确定清空分页「{page.get('name')}」的所有格子？"
         ) != QMessageBox.StandardButton.Yes:
             return
-        self.profile["slots"] = []
+        page["slots"] = []
         self._save()
-        self._refresh_labels()
-        self._log("已清空材料格子")
+        self._load_page_ui()
+        self._log("已清空格子")
 
     # ------------------------------------------------------------------
     # 多开 / 运行
@@ -735,11 +974,14 @@ class BagTab(QWidget):
             keys = p.get("keys") or {}
             tm = p.get("time") or {}
             self.edit_key.setText(str(keys.get("open_bag") or "b"))
+            self.edit_sell.setText(str(keys.get("sell") or ""))
             self.spin_buffer.setValue(float(tm.get("buffer", 1.0)))
             self.spin_open_wait.setValue(float(tm.get("open_wait", 3.0)))
             self.spin_confirm_wait.setValue(float(tm.get("confirm_wait", 1.0)))
+            self.spin_page_wait.setValue(float(tm.get("page_wait", 1.0)))
             self.spin_settle.setValue(float(tm.get("settle", 0.5)))
             self.spin_repeat.setValue(int(tm.get("slot_repeat", 1) or 1))
+            self.spin_max_rounds.setValue(int(tm.get("max_rounds", 50) or 50))
             self.chk_close.setChecked(bool(tm.get("close_bag", True)))
             idx = self.combo_mode.findData(str(p.get("input_mode") or "hybrid"))
             self.combo_mode.setCurrentIndex(idx if idx >= 0 else 0)
@@ -747,6 +989,8 @@ class BagTab(QWidget):
             self.chk_block.setChecked(bool(p.get("block_input", True)))
         finally:
             self._loading = False
+        self._refresh_pages_combo()
+        self._load_page_ui()
         self._refresh_labels()
 
     def _refresh_labels(self) -> None:
@@ -756,13 +1000,6 @@ class BagTab(QWidget):
         for key, lbl in self._pt_labels.items():
             pt = pts.get(key)
             lbl.setText(f"{pt[0]:.3f}, {pt[1]:.3f}" if pt else "未设置")
-        self.list_slots.clear()
-        for i, pt in enumerate(self.profile.get("slots") or [], 1):
-            try:
-                self.list_slots.addItem(
-                    f"#{i}  ({float(pt[0]):.3f}, {float(pt[1]):.3f})")
-            except (TypeError, ValueError, IndexError):
-                continue
 
     def _log(self, text: str) -> None:
         self.log.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {text}")

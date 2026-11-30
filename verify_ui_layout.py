@@ -309,14 +309,20 @@ if bag_tab is not None:
     check("清理背包：默认 1 秒缓冲",
           abs(bag_tab.spin_buffer.value() - 1.0) < 0.001,
           str(bag_tab.spin_buffer.value()))
-    bag_tab.profile["slots"] = [[0.1, 0.2], [0.3, 0.4]]
-    bag_tab._refresh_labels()
-    check("清理背包：格子列表显示编号和坐标",
+    bag_tab._current_page()["slots"] = [[0.1, 0.2], [0.3, 0.4]]
+    bag_tab._load_page_ui()
+    check("清理背包：格子列表显示编号和坐标（当前分页）",
           bag_tab.list_slots.count() == 2
           and "0.100" in bag_tab.list_slots.item(0).text(),
           str(bag_tab.list_slots.item(0).text()
               if bag_tab.list_slots.count() else ""))
-    bag_tab.profile["slots"] = []
+    bag_tab._current_page()["slots"] = []
+    check("清理背包：有分页下拉框 + 新建/删除分页",
+          bag_tab.combo_page.count() >= 1
+          and hasattr(bag_tab, "_add_page")
+          and hasattr(bag_tab, "_del_page"))
+    check("清理背包：有出售按键输入框",
+          hasattr(bag_tab, "edit_sell"))
 
 
 
