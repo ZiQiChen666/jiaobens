@@ -36,9 +36,12 @@ ROI_BOSS_HP = [0.60, 0.06, 0.34, 0.06]   # BOSS 血条：x 120..188, y 7..14
 
 
 def make_frame(enter_dialog=False, exit_dialog=False, progress=None,
-               boss_body=False, boss_hp=False, boss_body_alt=False):
+               boss_body=False, boss_hp=False, boss_body_alt=False,
+               warehouse=False):
     arr = np.full((H, W, 4), 40, np.uint8)
     arr[..., 3] = 255
+    if warehouse:      # 仓库面板：一大块浅色（和世界画面差异很大）
+        arr[12:108, 20:180] = [226, 226, 226, 255]
     if enter_dialog:
         arr[26:41, 70:130] = [60, 120, 220, 255]
     if exit_dialog:
@@ -60,8 +63,12 @@ def make_frame(enter_dialog=False, exit_dialog=False, progress=None,
 class FakeGame:
     def __init__(self, enter_appears=True, fill_time=2.0, fill_max=1.0,
                  body_appears=True, hp_dead_after_a=8,
-                 exit_appears=True, frames_move_first=0):
+                 exit_appears=True, frames_move_first=0,
+                 wh_esc_needed=1):
         self.t = 0.0
+        self.warehouse = False
+        self.wh_esc_needed = max(1, int(wh_esc_needed))
+        self._wh_esc = 0
         self.actions = []
         self.enter_appears = enter_appears
         self.fill_time = float(fill_time)
@@ -104,6 +111,7 @@ class FakeGame:
             progress=self.progress_value(),
             boss_body=self.state["body"],
             boss_hp=self.state["body"] and self.hp_alive(),
+            warehouse=getattr(self, "warehouse", False),
         )
 
     def snapshot(self, tag):
@@ -125,6 +133,10 @@ class FakeGame:
             self.state["exit"] = True
         elif pt == PT_EXIT_OK:
             self.state["exit"] = False
+        elif pt == (0.92, 0.08):
+            self.warehouse = True            # 点「仓库图标」→ 面板打开
+        elif pt == (0.60, 0.30):
+            self.deposit_count = getattr(self, "deposit_count", 0) + 1
         return True
 
     def tap(self, name):
@@ -133,6 +145,10 @@ class FakeGame:
             self.a_count += 1
         elif name == "space":
             self.pickup_count += 1
+        elif name == "esc" and self.warehouse:
+            self._wh_esc += 1
+            if self._wh_esc >= self.wh_esc_needed:
+                self.warehouse = False       # ESC 关掉仓库面板
         return True
 
 
@@ -533,7 +549,41 @@ check("点过仓库图标", (0.92, 0.08) in clicks_wh, str(clicks_wh))
 check("点过一键放入", (0.60, 0.30) in clicks_wh, str(clicks_wh))
 check("点仓库图标在一键放入之前",
       clicks_wh.index((0.92, 0.08)) < clicks_wh.index((0.60, 0.30)))
-check("ESC 正好按 2 下", taps_wh.count("esc") == 2, str(taps_wh.count("esc")))
+check("仓库面板一下 ESC 就关了 → 不再多按",
+      taps_wh.count("esc") == 1, str(taps_wh.count("esc")))
+check("一键放入确实点了（面板真的打开才算）",
+      getattr(g_wh, "deposit_count", 0) == 1,
+      str(getattr(g_wh, "deposit_count", 0)))
+
+# 需要 2 下 ESC 才能关掉的游戏：会按 2 下（不多不少）
+g_wh3 = FakeGame(fill_time=1.0, hp_dead_after_a=5, wh_esc_needed=2)
+r_wh3 = df.DungeonRunner(g_wh3, p_wh, log=lambda _s: None)
+r_wh3.hp_now = lambda: 5000
+r_wh3.run_round()
+_taps_wh3 = [a[1] for a in g_wh3.actions if a[0] == "tap"]
+check("需要 2 下 ESC 的游戏：正好按 2 下",
+      _taps_wh3.count("esc") == 2, str(_taps_wh3.count("esc")))
+
+# 仓库面板没打开（点图标没反应）→ 不点一键放入、一下 ESC 都不按
+class _NoWh(FakeGame):
+    def click_norm(self, point):
+        pt = tuple(round(float(v), 3) for v in point)
+        if pt == (0.92, 0.08):
+            self.actions.append(("click", pt))
+            return True                 # 点了，但面板没开
+        return super().click_norm(point)
+
+
+g_wh4 = _NoWh(fill_time=1.0, hp_dead_after_a=5)
+r_wh4 = df.DungeonRunner(g_wh4, p_wh, log=lambda _s: None)
+r_wh4.hp_now = lambda: 5000
+r_wh4.run_round()
+_clicks_wh4 = [a[1] for a in g_wh4.actions if a[0] == "click"]
+_taps_wh4 = [a[1] for a in g_wh4.actions if a[0] == "tap"]
+check("仓库没打开：不点一键放入",
+      (0.60, 0.30) not in _clicks_wh4, str(_clicks_wh4[-5:]))
+check("仓库没打开：一下 ESC 都不按（免得把设置按出来）",
+      _taps_wh4.count("esc") == 0, str(_taps_wh4.count("esc")))
 check("日志有“一键放入仓库”", any("一键放入仓库" in l for l in logs_wh),
       str(logs_wh[-4:]))
 

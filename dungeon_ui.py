@@ -375,13 +375,16 @@ class DungeonThread(QThread):
 
     def run(self) -> None:
         try:
+            def _log(text: str) -> None:
+                self.line.emit(f"{self.prefix}{text}" if self.prefix else text)
+
             game = df.WinGame(
-                self.hwnd, self.profile, log=self.line.emit, dry=self.dry,
+                self.hwnd, self.profile, log=_log, dry=self.dry,
                 snapshot_dir=df.snapshot_dir(), prefix=self.prefix,
                 stop_event=self._stop,
             )
             runner = df.DungeonRunner(
-                game, self.profile, log=self.line.emit,
+                game, self.profile, log=_log,
                 stop_event=self._stop, verbose=True,
             )
             if self.mode == "points":

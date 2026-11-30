@@ -1476,8 +1476,7 @@ class DungeonRunner:
             return
         try:
             self.trace = flow_log.StepLog(
-                self.kind_name(), hwnd,
-                log=lambda t: self._log(f"{self.log_tag} {t}"),
+                self.kind_name(), hwnd, log=self._log,
                 title=str(title or self.log_tag),
             )
         except Exception:
@@ -1601,31 +1600,42 @@ class DungeonRunner:
         self.game.sleep(0.45)
         return True
 
-    def settings_overlay_visible(self, frame=None) -> bool:
+    def settings_overlay_visible(self, frame=None, force: bool = False) -> bool:
         """画面是不是“整片变灰”的菜单/设置界面。
 
         默认关闭（之前误判导致乱按 ESC）；需在 detect.settings_esc 里显式打开。
-        阈值很严：近灰≥86%、平均饱和度≤12、亮度均匀且不特别暗。
+        force=True 时不看这个开关（只在本轮开始前 / 退本后这种地方用一次，
+        阈值很严：近灰≥86%、平均饱和度≤12、亮度均匀且不特别暗；
+        正常游戏画面近灰只有 2~8%，不会误判）。
         """
         cfg = self.p.get("detect") or {}
-        if not bool(cfg.get("settings_esc", False)):
+        if not force and not bool(cfg.get("settings_esc", False)):
             return False
         m = self.gray_metrics(frame)
         if not m:
             return False
-        gray = (m["frac"] >= 0.86 and m["sat"] <= 12.0
-                and m["std"] <= 45.0 and 55.0 <= m["val"] <= 205.0)
+        if force:
+            # 强制检查只在本轮开始前 / 退本后用一次：阈值比“自动 ESC”松一点，
+            # 但仍远高于正常画面（正常画面近灰只有 2~8%）。
+            gray = (m["frac"] >= 0.75 and m["sat"] <= 25.0
+                    and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
+        else:
+            gray = (m["frac"] >= 0.86 and m["sat"] <= 12.0
+                    and m["std"] <= 45.0 and 55.0 <= m["val"] <= 205.0)
         if gray:
             self.log(f"画面变灰：近灰 {m['frac'] * 100:.0f}% / "
                      f"饱和 {m['sat']:.0f} / 波动 {m['std']:.0f} / "
                      f"亮度 {m['val']:.0f}")
         return gray
 
-    def clear_settings_overlay(self, where: str = "") -> bool:
+    def clear_settings_overlay(self, where: str = "",
+                               force: bool = False) -> bool:
         """如果画面变灰（设置/菜单界面），按 ESC 退出去。返回是否处理过。"""
-        if not self.settings_overlay_visible():
+        if not self.settings_overlay_visible(force=force):
             return False
-        for i in range(3):
+        # force（强制检查）只按 1 下，避免误判时把设置菜单按出来
+        tries = 1 if force else 3
+        for i in range(tries):
             if self._stopping():
                 return True
             self.log("检测到设置/菜单界面"
@@ -3849,7 +3859,13 @@ class DungeonRunner:
         self.gap("拾取后缓冲")
 
     def deposit_to_warehouse(self) -> bool:
-        """一键放入仓库：点仓库图标 → 点「一键放入」→ 按 2 下 ESC 回主界面。"""
+        """一键放入仓库：点仓库图标 → 点「一键放入」→ 按 ESC 回主界面。
+
+        ESC 不再“闭眼按 N 下”：
+          · 仓库面板没打开（画面几乎没变）→ 不点「一键放入」、一下 ESC 都不按；
+          · 每次按完等最多 1.5s，看画面是不是回到点仓库之前的样子：
+            回来了就**不再按**（多按那一下会把设置菜单按出来，整屏变灰卡住）。
+        """
         cfg = self.p.get("warehouse") or {}
         if not cfg.get("enabled", True):
             return True
@@ -3863,17 +3879,46 @@ class DungeonRunner:
         open_wait = max(0.0, float(cfg.get("open_wait", 1.5) or 0.0))
 
         self.log("—— 一键放入仓库 ——")
+        before = self.grab()
         self.log("点「仓库图标」打开仓库")
         if not self.game.click_norm(icon):
             self.log("点仓库图标失败，跳过放仓库")
             return False
         self.game.sleep(gap + open_wait)
-        self.log("点「一键放入」")
+        opened = self.grab()
+        changed = (self.frame_diff(before, opened)
+                   if before is not None and opened is not None else 1.0)
+        if changed < 0.04:
+            self.log(f"仓库面板没打开（画面差异 {changed:.2f}）"
+                     "→ 不点「一键放入」、也不按 ESC（免得把设置按出来）")
+            self.log_gray_probe("仓库没打开")
+            self.release_focus()
+            return True
+        self.log(f"仓库打开了（画面差异 {changed:.2f}）→ 点「一键放入」")
         if not self.game.click_norm(deposit):
             self.log("点「一键放入」失败，跳过")
             return False
         self.game.sleep(gap)
+
+        def _closed() -> bool:
+            """画面是不是已经回到点仓库之前的样子（= 面板关了）。"""
+            if before is None:
+                return False
+            cur = self.grab()
+            if cur is None:
+                return False
+            return self.frame_diff(before, cur) <= 0.15
+
         for i in range(esc_times):
+            # 先看面板是不是已经自己关了：关了就不再按（多按会打开设置菜单）
+            deadline = self.game.now() + 1.5
+            while self.game.now() < deadline:
+                if _closed():
+                    break
+                self.game.sleep(0.25)
+            if _closed():
+                self.log("仓库面板已经关了 → 不再按 ESC")
+                break
             self.log(f"[ESC] 放仓库后回主界面（{i + 1}/{esc_times}）")
             self.game.tap("esc")
             self.game.sleep(gap)
@@ -3925,6 +3970,7 @@ class DungeonRunner:
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
                 self.clear_loading()
+                self.clear_settings_overlay("退本后")
                 return True
             if self.wait_anchor(spec, timeout, poll, "退出确认弹窗"):
                 self.log("点「确认」→ 等退出加载")
@@ -3934,6 +3980,7 @@ class DungeonRunner:
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
                 self.clear_loading()
+                self.clear_settings_overlay("退本后")
                 return True
             self.log(f"没识别到退出确认弹窗（等了 {timeout:.0f}s），再点一次「退出副本」")
         self.log(f"退出失败：{attempts} 次都没识别到退出确认弹窗")
@@ -3971,6 +4018,11 @@ class DungeonRunner:
         self._new_trace()
         self.log("=== 开始一轮 ===")
         self.log("[环境] " + self.env_banner())
+        # 上一轮要是把设置/菜单按出来了（整屏变灰），只提醒，不自动按 ESC
+        # （自动按 ESC 误判过好几次，宁可让你手动关一下）
+        if self.settings_overlay_visible(force=True):
+            self.log("⚠ 画面很灰（像是设置/菜单界面开着）→ 如果角色不动，"
+                     "手动按一下 ESC 关掉（程序不再自动按，避免误判）")
         st = self.trace.start("本轮", 轮=self._round_no)             if self.trace is not None else None
         # 只有「前台模式 + 允许抢占」才需要一开始就切前台；
         # 混合模式只在真正点击时借一下鼠标，点完马上还回去。
