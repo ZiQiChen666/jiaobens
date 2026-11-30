@@ -66,6 +66,51 @@ ACTIVE_NAME_FILE = "dungeon_active.txt"
 # 这样 A 窗口在点地图时，B 窗口不会同时把光标/前台抢走。
 _INPUT_LOCK = threading.RLock()
 
+# ---------------------------------------------------------------------------
+# 「加载页」闸门（进本 / 退本 的读条）
+#
+# 用户反馈：加载的时候切窗口/抢前台，会让这段加载慢很多。所以加载期间：
+#   · 别的窗口（多开）不许切前台；
+#   · 加载窗口自己也不去还原前台/光标；
+#   · 等加载结束再恢复。
+# 用全局计数（同一个进程里所有 runner 共用），带 60 秒兜底，防止某次
+# end_loading 漏调把整程序卡住。
+# ---------------------------------------------------------------------------
+_LOADING_LOCK = threading.Lock()
+_LOADING = {"count": 0, "hwnd": 0, "reason": "", "until": 0.0}
+LOADING_MAX_SECONDS = 60.0
+
+
+def loading_active() -> bool:
+    with _LOADING_LOCK:
+        if _LOADING["count"] <= 0:
+            return False
+        if _LOADING["until"] and time.monotonic() > _LOADING["until"]:
+            _LOADING["count"] = 0
+            _LOADING["until"] = 0.0
+            return False
+        return True
+
+
+def loading_reason() -> str:
+    with _LOADING_LOCK:
+        return str(_LOADING.get("reason") or "")
+
+
+def begin_loading(hwnd: int, reason: str = "加载中") -> None:
+    with _LOADING_LOCK:
+        _LOADING["count"] += 1
+        _LOADING["hwnd"] = int(hwnd or 0)
+        _LOADING["reason"] = str(reason or "加载中")
+        _LOADING["until"] = time.monotonic() + LOADING_MAX_SECONDS
+
+
+def end_loading() -> None:
+    with _LOADING_LOCK:
+        _LOADING["count"] = max(0, _LOADING["count"] - 1)
+        if _LOADING["count"] == 0:
+            _LOADING["until"] = 0.0
+
 # 多开时几个窗口会同时想 OCR；RapidOCR 那个引擎不是多线程安全的，串起来。
 _OCR_LOCK = threading.RLock()
 
@@ -943,8 +988,34 @@ class WinGame:
             except Exception:
                 pass
 
+    def wait_loading_done(self, timeout: float = 40.0) -> bool:
+        """别人在加载时先别切窗口（切来切去加载会变慢）。"""
+        started = time.monotonic()
+        logged = False
+        while loading_active():
+            if self.stop_event is not None and self.stop_event.is_set():
+                return False
+            if not logged:
+                logged = True
+                self.log("[加载中] " + (loading_reason() or "有窗口在加载")
+                         + " → 先不切窗口（切窗口会让加载变慢），等它加载完…")
+            if time.monotonic() - started >= timeout:
+                self.log(f"[加载中] 等了 {timeout:.0f}s 还没结束 → 先继续")
+                return True
+            self.sleep(0.2)
+        return True
+
     def _activate_foreground(self) -> bool:
         """强制把游戏切到前台（真实点击前用，不看输入模式）。"""
+        # 加载页期间一律不切窗口（除非本来就在前台）
+        if loading_active():
+            try:
+                if int(win32gui.GetForegroundWindow() or 0) == int(self.hwnd):
+                    return True
+            except Exception:
+                pass
+            if not self.wait_loading_done():
+                return False
         with _INPUT_LOCK:
             try:
                 if int(win32gui.GetForegroundWindow() or 0) == self.hwnd:
@@ -1040,7 +1111,8 @@ class WinGame:
             self.last_error = f"PostMessage 失败：{exc}"
             return False
 
-    def click_norm(self, point, keep_cursor: bool = False) -> bool:
+    def click_norm(self, point, keep_cursor: bool = False,
+                   button: str = "left") -> bool:
         """按**客户区**归一化坐标点击（和标定截图用的同一个坐标系）。
 
         重要：`capture_client_bgra` 虽然用 PrintWindow 抓了整个窗口，
@@ -1083,25 +1155,31 @@ class WinGame:
             root = 0
         _owner = "本窗口" if root == int(self.hwnd) else f"0x{root:X}"
         _fg = "本窗口" if fg == int(self.hwnd) else f"0x{fg:X}"
+        right = str(button or "left").lower().startswith("right")
         self.last_click_info = {"客户区": (cx, cy), "屏幕": (sx, sy),
                                 "前台": _fg, "压着": _owner,
-                                "尺寸": f"{cw}x{ch}"}
-        self.log(f"[点击] 客户区({cx},{cy}) → 屏幕({sx},{sy})"
-                 f" / 客户区 {cw}x{ch} / 前台 {_fg} / 点击点上压着 {_owner}")
+                                "尺寸": f"{cw}x{ch}",
+                                "按钮": "右键" if right else "左键"}
+        self.log(f"[点击] {'右键' if right else '左键'} 客户区({cx},{cy}) → "
+                 f"屏幕({sx},{sy}) / 客户区 {cw}x{ch} / 前台 {_fg} / "
+                 f"点击点上压着 {_owner}")
         if self.force_grab or self.click_real():
             # 标定点位一律用真实鼠标：切前台 → 移光标点一下 → 光标/前台还原。
             # 后台 PostMessage 在有的游戏里会点歪，角色就“跑乱”。
             return self._grab_click(sx, sy, keep_cursor=keep_cursor,
-                                    borrow=True)
+                                    borrow=True, button=button)
         if self.profile.get("prime_activate", True):
             app.prime_background_input(self.hwnd, activate=True)
-        ok = app.post_click_client(self.hwnd, cx, cy)
+        if right:
+            ok = app.post_right_click_client(self.hwnd, cx, cy)
+        else:
+            ok = app.post_click_client(self.hwnd, cx, cy)
         if not ok:
             self.last_error = "后台点击发送失败"
         return ok
 
     def _grab_click(self, x: int, y: int, keep_cursor: bool = False,
-                    borrow: bool = False) -> bool:
+                    borrow: bool = False, button: str = "left") -> bool:
         """真实鼠标点击。x/y 是**屏幕坐标**（click_norm 已按客户区换算好）。
 
         borrow=True：临时把游戏切到前台、借光标点一下，点完把光标和前台还回去。
@@ -1184,13 +1262,19 @@ class WinGame:
                     self._release_topmost_and_cover(topmost_set, hidden_cover)
                     return False
                 try:
-                    self.log(f"[真实点击] 光标 → 屏幕({int(x)},{int(y)})，前台 "
+                    _right = str(button or "left").lower().startswith("right")
+                    self.log(f"[真实点击] {'右键' if _right else '左键'} 光标 → "
+                             f"屏幕({int(x)},{int(y)})，前台 "
                              + ("本窗口" if fg == self.hwnd else f"0x{fg:X}"))
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    _down = (win32con.MOUSEEVENTF_RIGHTDOWN if _right
+                             else win32con.MOUSEEVENTF_LEFTDOWN)
+                    _up = (win32con.MOUSEEVENTF_RIGHTUP if _right
+                           else win32con.MOUSEEVENTF_LEFTUP)
+                    win32api.mouse_event(_down, 0, 0, 0, 0)
                     self.sleep(0.04)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    win32api.mouse_event(_up, 0, 0, 0, 0)
                     self.sleep(0.08)
                     if keep_cursor:
                         # 「按住不放」：光标/前台先别还原，让游戏把提示框弹出来
@@ -1360,6 +1444,7 @@ class DungeonRunner:
         self._round_no = 0
         # 结构化步骤日志（每轮建一个 trace 文件，见 flow_log.py）
         self.trace = None
+        self._loading_marked = False
 
     # -- 日志 / 工具 --
     def log(self, text: str) -> None:
@@ -2437,8 +2522,31 @@ class DungeonRunner:
         return ((self.p.get("enter") or {}).get("progress") or {})
 
     # ---- 动作缓冲 ----
+    def mark_loading(self, reason: str = "加载中") -> None:
+        """进入「加载页」：全局禁止切窗口（加载时切窗口会变慢）。"""
+        if getattr(self, "_loading_marked", False):
+            return
+        self._loading_marked = True
+        try:
+            begin_loading(getattr(self.game, "hwnd", 0), reason)
+        except Exception:
+            pass
+        self.log(f"[加载] {reason} → 加载期间不切窗口（切窗口会让加载变慢）")
+
+    def clear_loading(self) -> None:
+        if not getattr(self, "_loading_marked", False):
+            return
+        self._loading_marked = False
+        try:
+            end_loading()
+        except Exception:
+            pass
+        self.log("[加载] 加载结束 → 恢复切窗口")
+
     def release_focus(self) -> None:
         """把前台还给用户（混合模式下纯键盘阶段用）。"""
+        if loading_active():
+            return
         fn = getattr(self.game, "release_focus", None)
         if callable(fn):
             try:
@@ -2448,6 +2556,8 @@ class DungeonRunner:
 
     def restore_user_foreground(self) -> None:
         """把前台还给用户（挂机/打架时窗口不用留在前台）。"""
+        if loading_active():
+            return
         fn = getattr(self.game, "restore_user_foreground", None)
         if callable(fn):
             try:
@@ -2578,6 +2688,13 @@ class DungeonRunner:
         return False
 
     def enter_dungeon(self) -> bool:
+        """进本（包一层：不管从哪条路返回，都要把「加载中」状态清掉）。"""
+        try:
+            return self._enter_dungeon_impl()
+        finally:
+            self.clear_loading()
+
+    def _enter_dungeon_impl(self) -> bool:
         """① 点副本入口 → 立刻盯弹窗（出现就点）→ 进度条 ≥90% 才算进本。
 
         识别不到弹窗时不会傻等：过了 blind_confirm_after 秒就先盲点一次
@@ -2595,6 +2712,7 @@ class DungeonRunner:
         spec = self.enter_dialog_spec() or {}
         poll = max(0.2, float((self.p.get("detect") or {}).get("poll", 0.4)))
 
+        self.clear_loading()          # 上一次没走完的加载状态先清掉
         if not enter.get("dungeon_pt"):
             self.log("没有标定「副本入口」，跳过进本这一步")
             return True
@@ -2640,6 +2758,7 @@ class DungeonRunner:
                             if hits >= 2:
                                 self.log(f"识别到进入弹窗（{self.game.now() - start:.1f}s"
                                          f"，相似度 {sim:.2f}）→ 点「进入游戏」")
+                                self.mark_loading("进本加载")
                                 self.game.click_norm(confirm_pt)
                                 self.release_focus()
                                 break
@@ -2652,6 +2771,7 @@ class DungeonRunner:
                 if (not blind_done
                         and self.game.now() - start >= blind_after):
                     self.log(f"{blind_after:.0f}s 没识别到弹窗 → 先盲点一次「进入游戏」")
+                    self.mark_loading("进本加载")
                     self.game.click_norm(confirm_pt)
                     self.release_focus()
                     blind_done = True
@@ -2671,11 +2791,13 @@ class DungeonRunner:
             # 用进度条验证到底进没进
             self.gap("点进入后缓冲")
             if self.wait_progress(load_wait):
+                self.clear_loading()
                 self.gap("进本完成后缓冲")
                 self.release_focus()
                 return True
             loaded = self._loaded_spec()
             if (loaded or {}).get("roi") and self.wait_until(loaded, 3.0, "副本内特征"):
+                self.clear_loading()
                 self.gap("进本完成后缓冲")
                 self.release_focus()
                 return True
@@ -2683,6 +2805,7 @@ class DungeonRunner:
                     and not getattr(self, "_last_progress_seen", False)):
                 self.log("没测到加载进度条 → 但已经点过「进入游戏」，"
                          "先按已进本继续（到 BOSS 点再看结果）")
+                self.clear_loading()
                 return True
             self.log("没看到加载进度条 → 认为没进副本，重新寻路")
         self.log(f"进本失败：{attempts} 次都没能进副本")
@@ -3760,6 +3883,13 @@ class DungeonRunner:
         return True
 
     def exit_dungeon(self) -> bool:
+        """退出副本（包一层：不管从哪条路返回，都把「加载中」状态清掉）。"""
+        try:
+            return self._exit_dungeon_impl()
+        finally:
+            self.clear_loading()
+
+    def _exit_dungeon_impl(self) -> bool:
         """③ 退出：点「退出副本」→ 识别独立的「退出确认弹窗」→ 点「确认」。"""
         exit_cfg = self.p.get("exit") or {}
         exit_pt = exit_cfg.get("exit_pt")
@@ -3772,6 +3902,7 @@ class DungeonRunner:
         settle = float(exit_cfg.get("settle", 10.0))
         poll = max(0.2, float((self.p.get("detect") or {}).get("poll", 0.5)))
 
+        self.clear_loading()          # 上一次没走完的加载状态先清掉
         if not exit_pt:
             self.log("没有标定「退出副本」按钮，跳过退出")
             return False
@@ -3788,17 +3919,21 @@ class DungeonRunner:
             if not spec.get("roi"):
                 # 没框退出确认弹窗区域：直接盲点确认（兼容老标定）
                 self.log("没标定「退出确认弹窗区域」→ 直接点「确认」（盲点）")
+                self.mark_loading("退本加载")
                 self.game.click_norm(confirm_pt)
                 self.release_focus()
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
+                self.clear_loading()
                 return True
             if self.wait_anchor(spec, timeout, poll, "退出确认弹窗"):
                 self.log("点「确认」→ 等退出加载")
+                self.mark_loading("退本加载")
                 self.game.click_norm(confirm_pt)
                 self.release_focus()
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
+                self.clear_loading()
                 return True
             self.log(f"没识别到退出确认弹窗（等了 {timeout:.0f}s），再点一次「退出副本」")
         self.log(f"退出失败：{attempts} 次都没识别到退出确认弹窗")

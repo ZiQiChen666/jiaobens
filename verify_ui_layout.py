@@ -289,6 +289,35 @@ if auto_tab is not None:
     check("自动化合：简单模式写进了配置",
           bool((auto_tab.settings.get("simple") or {}).get("enabled")) is False)
 
+# ---- 清理背包页 ------------------------------------------------------
+bag_tab = getattr(w, "bag_tab", None)
+check("清理背包页存在", bag_tab is not None)
+if bag_tab is not None:
+    w.tabs.setCurrentWidget(bag_tab)
+    for _ in range(8):
+        qa.processEvents()
+    scan(bag_tab, "清理背包页")
+    check("清理背包：有多开 4 行 + 一键清理/停止/诊断报告",
+          len(bag_tab.multi_combos) == 4
+          and hasattr(bag_tab, "btn_one")
+          and hasattr(bag_tab, "btn_stop")
+          and hasattr(bag_tab, "btn_report"))
+    check("清理背包：材料格子列表可增删",
+          hasattr(bag_tab, "list_slots")
+          and hasattr(bag_tab, "_add_slot")
+          and hasattr(bag_tab, "_del_slots"))
+    check("清理背包：默认 1 秒缓冲",
+          abs(bag_tab.spin_buffer.value() - 1.0) < 0.001,
+          str(bag_tab.spin_buffer.value()))
+    bag_tab.profile["slots"] = [[0.1, 0.2], [0.3, 0.4]]
+    bag_tab._refresh_labels()
+    check("清理背包：格子列表显示编号和坐标",
+          bag_tab.list_slots.count() == 2
+          and "0.100" in bag_tab.list_slots.item(0).text(),
+          str(bag_tab.list_slots.item(0).text()
+              if bag_tab.list_slots.count() else ""))
+    bag_tab.profile["slots"] = []
+
 
 
 

@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.29.0"
+APP_VERSION = "3.30.0"
 APP_VERSION_DATE = "2026-11-28"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -608,6 +608,28 @@ def post_click_client(
     if hold_seconds > 0:
         time.sleep(hold_seconds)
     ok = _post_message(hwnd, win32con.WM_LBUTTONUP, 0, lparam) or ok
+    _post_message(hwnd, WM_MOUSEMOVE, 0, lparam)
+    return ok
+
+
+def post_right_click_client(
+    hwnd: int, client_x: int, client_y: int, hold_seconds: float = 0.04
+) -> bool:
+    """后台右键点击（纯消息，不动真实鼠标）。清理背包要用。"""
+    if not win32gui.IsWindow(hwnd):
+        return False
+    lparam = _mouse_lparam(client_x, client_y)
+    prime_background_input(hwnd)
+    ok = _post_message(hwnd, WM_MOUSEMOVE, 0, lparam)
+    ok = (
+        _post_message(
+            hwnd, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, lparam
+        )
+        or ok
+    )
+    if hold_seconds > 0:
+        time.sleep(hold_seconds)
+    ok = _post_message(hwnd, win32con.WM_RBUTTONUP, 0, lparam) or ok
     _post_message(hwnd, WM_MOUSEMOVE, 0, lparam)
     return ok
 
@@ -4606,6 +4628,24 @@ class MainWindow(QMainWindow):
                 + chr(10) + detail
             )
             print(f"[警告] 自动化合页加载失败：{type(exc).__name__}: {exc}")
+        try:
+            from bag_clean_ui import BagTab
+
+            self.bag_tab = BagTab(self)
+            self.tabs.addTab(self.bag_tab, "清理背包")
+            self._log_startup(
+                f"清理背包页已加载（tab 序号 "
+                f"{self.tabs.indexOf(self.bag_tab)}）"
+            )
+        except Exception as exc:  # 清理背包页加载失败不影响主流程
+            self.bag_tab = None
+            import traceback
+
+            self._log_startup(
+                f"清理背包页加载失败：{type(exc).__name__}: {exc}"
+                + chr(10) + traceback.format_exc()
+            )
+            print(f"[警告] 清理背包页加载失败：{type(exc).__name__}: {exc}")
         root.addWidget(self.tabs, 1)
 
         self.hint_label = QLabel(

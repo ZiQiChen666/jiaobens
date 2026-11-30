@@ -1843,6 +1843,53 @@ for _esc, _asm, _want, _name in (
     n = len([a for a in g.actions if a == ("tap", "esc")])
     check(f"回收界面：{_name}", n == _want, f"esc={n} want={_want}")
 
+# ---- 11) 加载页期间不切窗口（进本/退本读条） -------------------------
+check("加载闸门：默认是关的", df.loading_active() is False)
+g_load = FakeGame()
+r_load = df.DungeonRunner(g_load, build_profile(), log=lambda _s: None)
+r_load.restore_user_foreground = df.DungeonRunner.restore_user_foreground.__get__(r_load)
+calls = {"restored": 0}
+g_load.restore_user_foreground = lambda quiet=False: calls.__setitem__(
+    "restored", calls["restored"] + 1)
+r_load.mark_loading("进本加载")
+check("加载中：全局标记生效", df.loading_active() is True)
+check("加载中：不把前台还给用户（不切窗口）",
+      (r_load.restore_user_foreground(), calls["restored"] == 0)[1],
+      str(calls))
+r_load.clear_loading()
+check("加载结束：标记清掉", df.loading_active() is False)
+r_load.restore_user_foreground()
+check("加载结束后：恢复还前台", calls["restored"] == 1, str(calls))
+
+# 进本失败（3 次都没进）也要把加载状态清掉，不能把程序卡住
+r_load2 = df.DungeonRunner(FakeGame(), build_profile(), log=lambda _s: None)
+
+
+def _fake_enter_fail():
+    r_load2.mark_loading("进本加载")       # 假装已经进入加载页
+    return False
+
+
+r_load2._enter_dungeon_impl = _fake_enter_fail
+_ok_load2 = r_load2.enter_dungeon()
+check("进本失败也会清掉加载状态（不会一直不让切窗口）",
+      _ok_load2 is False and df.loading_active() is False,
+      f"ok={_ok_load2} loading={df.loading_active()}")
+
+r_load3 = df.DungeonRunner(FakeGame(), build_profile(), log=lambda _s: None)
+
+
+def _fake_exit_fail():
+    r_load3.mark_loading("退本加载")
+    return False
+
+
+r_load3._exit_dungeon_impl = _fake_exit_fail
+_ok_load3 = r_load3.exit_dungeon()
+check("退本失败也会清掉加载状态",
+      _ok_load3 is False and df.loading_active() is False,
+      f"ok={_ok_load3} loading={df.loading_active()}")
+
 print()
 if fails:
     print("FAIL:", fails)
