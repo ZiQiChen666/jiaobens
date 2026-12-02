@@ -1087,6 +1087,28 @@ check("疲劳：每次点完都松开（2 次）", g_fat2.holds == 2, str(g_fat2
 check("疲劳：最终返回读不到", got_fat2[0] is None, str(got_fat2))
 check("疲劳：每次按住 hold_seconds（≥6s）", g_fat2.t >= 6.0, f"{g_fat2.t:.1f}s")
 
+# OCR 多读一位（-459/1000 读成 -4591/1000）→ 不能用这次结果，继续读下一个
+g_sane = HoldGame()
+g_sane.ready_at = 0.0
+_sane_calls = {"n": 0}
+
+
+def _bad_then_good_fat(data, w, h, rect):
+    _sane_calls["n"] += 1
+    if _sane_calls["n"] == 1:
+        return -4591, 1000, ""
+    return -450, 1000, ""
+
+
+df.app.ocr_fatigue_from_bgra = _bad_then_good_fat
+try:
+    r_sane = df.DungeonRunner(g_sane, p_fat, log=lambda _s: None)
+    got_sane = r_sane.fatigue_check()
+finally:
+    df.app.ocr_fatigue_from_bgra = _real_fat_ocr
+check("疲劳：OCR 多读一位（-4591/1000）→ 丢弃，继续读到 -450 为止",
+      got_sane[0] == -450 and _sane_calls["n"] >= 2, str(got_sane))
+
 # ---- hp_now：现拍 + OCR 串行 ----------------------------------------
 g_fresh = FakeGame()
 r_fresh = df.DungeonRunner(g_fresh, build_profile(), log=lambda _s: None)
@@ -1590,7 +1612,7 @@ def _colorful_frame(w=W, h=H):
     return (w, h, arr.tobytes())
 
 _p_gray = build_profile()
-_p_gray["detect"]["settings_esc"] = True   # 该功能默认关了，用例里显式打开
+_p_gray["detect"]["settings_esc"] = True   # 定期检查开关（现在是“有证据才按”）
 _r_gray = df.DungeonRunner(FakeGame(), _p_gray, log=lambda _s: None)
 check("整屏变灰 → 识别成设置/菜单界面",
       _r_gray.settings_overlay_visible(_solid_frame((128, 128, 128))) is True)
@@ -1607,13 +1629,117 @@ class _GrayGame(FakeGame):
     def grab(self):
         return self._frame
 
-_g_gray = _GrayGame(_solid_frame((128, 128, 128)))
-_r_gray2 = df.DungeonRunner(_g_gray, _p_gray, log=lambda _s: None)
+# 只有“变灰”不能按 ESC：ESC 是打开设置的键，盲按会把菜单按出来
+g_gray = _GrayGame(_solid_frame((128, 128, 128)))
+_r_gray2 = df.DungeonRunner(g_gray, _p_gray, log=lambda _s: None)
 _did = _r_gray2.clear_settings_overlay("自检")
-check("变灰时会按 ESC 退出（最多 3 下）",
-      _did is True and sum(1 for a in _g_gray.actions
-                           if a == ("tap", "esc")) >= 1,
-      str(_g_gray.actions))
+check("只有画面变灰、OCR 没证据 → 一下 ESC 都不按",
+      _did is False
+      and not any(a == ("tap", "esc") for a in g_gray.actions),
+      str(g_gray.actions))
+
+
+def _settings_ocr(data, w, h, roi):
+    """灰画面 → 假装 OCR 读到设置菜单文字；彩色画面 → 读不到。"""
+    arr = np.frombuffer(data, np.uint8).reshape((h, w, 4))[..., :3]
+    if int(arr.max()) - int(arr.min()) <= 8:
+        return "音效 画质 分辨率 返回游戏"
+    return ""
+
+
+class _MenuGame(_GrayGame):
+    """整屏灰色 = 设置菜单开着；按 ESC 关掉（closes_after 次后关）。"""
+    client_size = (W, H)
+
+    def __init__(self, closes_after=1):
+        super().__init__(_solid_frame((128, 128, 128)))
+        self.settings_open = True
+        self.closes_after = max(1, int(closes_after))
+        self.esc_count = 0
+
+    def grab(self):
+        if self.settings_open:
+            return _solid_frame((128, 128, 128))
+        return _colorful_frame()
+
+    def tap(self, name):
+        super().tap(name)
+        if name == "esc":
+            self.esc_count += 1
+            if self.esc_count >= self.closes_after:
+                self.settings_open = False
+        return True
+
+
+_real_text_ocr = df.app.ocr_text_from_bgra
+df.app.ocr_text_from_bgra = _settings_ocr
+try:
+    # 1) OCR 有证据 → 按 1 下 ESC，菜单关了就不再按
+    g_menu = _MenuGame(closes_after=1)
+    r_menu = df.DungeonRunner(g_menu, _p_gray, log=lambda _s: None)
+    _did_menu = r_menu.clear_settings_overlay("自检")
+    check("OCR 读到设置文字 → 有证据才按 ESC，关了只按 1 下",
+          _did_menu is True and g_menu.esc_count == 1
+          and g_menu.settings_open is False,
+          f"esc={g_menu.esc_count} open={g_menu.settings_open}")
+
+    # 2) 菜单关不掉也最多 2 下：不能出现“3 下 = 开-关-开”
+    g_stuck = _MenuGame(closes_after=99)
+    r_stuck = df.DungeonRunner(g_stuck, _p_gray, log=lambda _s: None)
+    r_stuck.clear_settings_overlay("自检")
+    check("设置菜单关不掉 → 最多按 2 下 ESC（不会停在第 3 下又打开）",
+          g_stuck.esc_count == 2, f"esc={g_stuck.esc_count}")
+
+    # 3) 等锚点时菜单突然开着 → OCR 有证据自动关掉，然后继续识别成功
+    class _MenuWaitGame(_MenuGame):
+        def grab(self):
+            if self.settings_open:
+                return _solid_frame((128, 128, 128))
+            return make_frame(boss_body=True)
+
+    g_wait = _MenuWaitGame(closes_after=1)
+    p_wait = build_profile()
+    r_wait = df.DungeonRunner(g_wait, p_wait, log=lambda _s: None)
+    ok_wait = r_wait.wait_until(
+        p_wait["farm"]["boss_present"], 8.0, "BOSS 身形")
+    check("等锚点时被设置菜单挡住 → 有证据自动 ESC 关掉，识别继续",
+          ok_wait is True and g_wait.settings_open is False
+          and g_wait.esc_count == 1,
+          f"ok={ok_wait} esc={g_wait.esc_count} open={g_wait.settings_open}")
+
+    # 4) 菜单不够灰（半透明）→ 等待超过 60% 超时后也会 OCR 一次，找到证据就关
+    _probe_state = {"open": True}
+
+    def _probe_ocr(data, w, h, roi):
+        return "音效 画质 分辨率 返回游戏" if _probe_state["open"] else ""
+
+    class _ColorMenuGame(_MenuGame):
+        def grab(self):
+            if self.settings_open:
+                return _colorful_frame()      # 彩色/半透明菜单，不算“整屏灰”
+            return make_frame(boss_body=True)
+
+        def tap(self, name):
+            super().tap(name)
+            if name == "esc":
+                _probe_state["open"] = False
+            return True
+
+    df.app.ocr_text_from_bgra = _probe_ocr
+    g_color_menu = _ColorMenuGame(closes_after=1)
+    p_color_menu = build_profile()
+    r_color_menu = df.DungeonRunner(
+        g_color_menu, p_color_menu, log=lambda _s: None)
+    ok_color_menu = r_color_menu.wait_until(
+        p_color_menu["farm"]["boss_present"], 8.0, "BOSS 身形")
+    check("半透明菜单（画面不够灰）：快超时时也 OCR 确认，有证据就关",
+          ok_color_menu is True and g_color_menu.settings_open is False
+          and g_color_menu.esc_count == 1,
+          f"ok={ok_color_menu} esc={g_color_menu.esc_count}")
+    df.app.ocr_text_from_bgra = _settings_ocr
+finally:
+    df.app.ocr_text_from_bgra = _real_text_ocr
+
 _g_col = _GrayGame(_colorful_frame())
 _r_col = df.DungeonRunner(_g_col, _p_gray, log=lambda _s: None)
 _did2 = _r_col.clear_settings_overlay("自检")

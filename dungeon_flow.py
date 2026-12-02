@@ -260,8 +260,9 @@ DEFAULT_PROFILE: dict = {
         "sim": 0.80,        # 主相似度阈值
         "sim_loose": 0.60,  # 宽松阈值（配合 ink 占比一起判断）
         "ink_min": 0.05,    # 宽松判定时要求的“区域有东西”比例
-        # 画面突然变灰（设置/菜单界面）时自动按 ESC 退出。
-        # 默认关闭：之前会把灰色地图/画面误判成设置菜单，导致乱按 ESC。
+        # 挂机时定期检查“是不是被 ESC 打开了设置菜单”。
+        # 注意：现在只做“变灰 → OCR 找证据 → 有证据才按 ESC”，绝不盲按；
+        # 打开它不会再出现“多按 ESC 把菜单按出来”的问题。
         "settings_esc": False,
         "settings_check_every": 12.0,   # 挂机时多久看一眼（秒）
         "settings_cooldown": 30.0,      # 退出设置后多久内不再重复查
@@ -834,7 +835,9 @@ class WinGame:
             os.makedirs(self.snapshot_dir, exist_ok=True)
             stamp = datetime.datetime.now().strftime("%H%M%S")
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)[:40]
-            img.save(os.path.join(self.snapshot_dir, f"{stamp}_{safe}.png"))
+            # 多开时 runs/ 是共用的：文件名带窗口句柄，避免几个窗口的截图混在一起
+            img.save(os.path.join(
+                self.snapshot_dir, f"{stamp}_{int(self.hwnd):X}_{safe}.png"))
             self._snapshot_count += 1
             # 每次都清一下：多开时每个线程各算各的，只靠 %20 会越攒越多
             _prune_snapshots(self.snapshot_dir)
@@ -1190,6 +1193,14 @@ class WinGame:
         A 窗口把光标移到地图上、B 窗口又还回去的情况。
         """
         hybrid = self.hybrid_mode()
+        # 别的窗口正在加载时，先在输入锁**外面**等：
+        # 否则会拿着全局 _INPUT_LOCK 干等最多 40s，把其它窗口全部卡住。
+        if loading_active():
+            try:
+                if int(win32gui.GetForegroundWindow() or 0) != self.hwnd:
+                    self.wait_loading_done()
+            except Exception:
+                pass
         with _INPUT_LOCK:
             saved_cursor = None
             blocked = False
@@ -1241,31 +1252,44 @@ class WinGame:
                     except Exception:
                         topmost_set = False
                 if not self._point_belongs_to_self(x, y):
-                    # 最后手段：临时隐藏压在上面的“兄弟游戏窗口”，点完立刻恢复
+                    # 最后手段：不再隐藏兄弟游戏窗口（隐藏会让它的截图/输入全废，
+                    # 多开互相影响）。直接跳过这一次，让流程自己重试。
                     cover = self._covering_root(x, y)
-                    if cover and cover != self.hwnd:
-                        try:
-                            title = win32gui.GetWindowText(cover) or ""
-                        except Exception:
-                            title = ""
-                        if "CreatureCurios" in title:
-                            try:
-                                win32gui.ShowWindow(cover, win32con.SW_HIDE)
-                                hidden_cover = cover
-                                self.sleep(0.10)
-                            except Exception:
-                                hidden_cover = 0
-                if not self._point_belongs_to_self(x, y):
+                    try:
+                        title = (win32gui.GetWindowText(cover) or "") if cover else ""
+                    except Exception:
+                        title = ""
                     self.last_error = "点击目标被其它窗口挡住"
-                    self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
-                             "（多开重叠，置顶/隐藏后仍不行）→ 跳过这次点击，避免点错窗口")
+                    self.log(f"点击目标 ({int(x)},{int(y)}) 被其它窗口挡住"
+                             + (f"（0x{cover:X} {title[:24]}）" if cover else "")
+                             + " → 跳过这次点击（不隐藏兄弟窗口，避免影响别的号）")
+                    self._release_topmost_and_cover(topmost_set, hidden_cover)
+                    return False
+                # 按住预设：真正按下鼠标之前再确认一次（防止刚好被别的窗口抢到上面），
+                # 日志打**当前**前台/压着谁，不再用激活前的旧值误导排查。
+                try:
+                    now_fg = int(win32gui.GetForegroundWindow() or 0)
+                except Exception:
+                    now_fg = 0
+                try:
+                    real_window = bool(win32gui.IsWindow(int(self.hwnd)))
+                except Exception:
+                    real_window = False
+                cover_now = (self._covering_root(x, y)
+                             if real_window else 0)
+                if cover_now and cover_now != int(self.hwnd):
+                    self.last_error = "点击前一刻目标点被其它窗口挡住"
+                    self.log(f"点击前一刻 ({int(x)},{int(y)}) 上压着 0x{cover_now:X}"
+                             " → 跳过这次点击，避免点到别的号")
                     self._release_topmost_and_cover(topmost_set, hidden_cover)
                     return False
                 try:
                     _right = str(button or "left").lower().startswith("right")
                     self.log(f"[真实点击] {'右键' if _right else '左键'} 光标 → "
                              f"屏幕({int(x)},{int(y)})，前台 "
-                             + ("本窗口" if fg == self.hwnd else f"0x{fg:X}"))
+                             + ("本窗口" if now_fg == self.hwnd
+                                else f"0x{now_fg:X}")
+                             + f" / 压着 {'本窗口' if not cover_now else f'0x{cover_now:X}'}")
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
                     _down = (win32con.MOUSEEVENTF_RIGHTDOWN if _right
@@ -1415,6 +1439,10 @@ class DungeonRunner:
         # 按 3.25.17 的做法，不靠画面猜：按了 M、但还没成功点到地图点
         # → 地图很可能还开着，下一次不要再按 M（再按一次会关掉）。
         self._map_assumed_open = False
+        # 设置/菜单界面：上次处理时间 + OCR 探测节流（只在画面很灰时才 OCR）
+        self._settings_cleared_at = 0.0
+        self._last_settings_probe = -999.0
+        self._last_settings_text_probe = -999.0
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -1569,87 +1597,149 @@ class DungeonRunner:
         return any(k in t for k in ("音效", "画质", "分辨率", "返回游戏",
                                     "退出游戏", "音量", "按键设置", "界面设置"))
 
-    def detect_settings_by_ocr(self, where: str = "") -> bool:
-        """OCR 看一下疲劳区域：读到“设置/音效…”才按 ESC（有证据才按）。"""
+    def settings_text_evidence(self, frame=None, where: str = "") -> str:
+        """用 OCR 找“设置/菜单真的开着”的正面证据；读到返回文字，读不到返回 ""。
+
+        只做识别、不按键。设置菜单整屏都是字，所以疲劳区域没读到时再全屏读一次
+        （只有画面很灰时才会走到这里，正常打怪不会多花 OCR 时间）。
+        """
         if not hasattr(self.game, "client_size"):   # 假窗口（自检）不做真 OCR
-            return False
+            return ""
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        rects = []
         roi = self.fatigue_roi()
-        if not roi:
-            return False
-        frame = self.grab()
-        if frame is None:
-            return False
-        w, h, data = frame
-        try:
-            rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
-            if _OCR_LOCK.acquire(timeout=2.0):
+        if roi:
+            try:
+                rects.append(app.roi_from_norm(
+                    tuple(float(v) for v in roi), w, h))
+            except Exception:
+                pass
+        # 菜单可能整屏盖住：疲劳区域认不出时再全屏认一次
+        rects.append((0, 0, w, h))
+        for rect in rects:
+            try:
+                if not _OCR_LOCK.acquire(timeout=2.0):
+                    return ""
                 try:
                     text = app.ocr_text_from_bgra(data, w, h, rect)
                 finally:
                     _OCR_LOCK.release()
-            else:
-                return False
-        except Exception:
+            except Exception:
+                continue
+            if self.looks_like_settings_text(text):
+                self.log(f"OCR 读到设置/菜单文字（{text.strip()[:40]}）"
+                         + (f"（{where}）" if where else ""))
+                return text
+        return ""
+
+    def _press_esc_close_settings(self, where: str = "") -> bool:
+        """**有 OCR 证据后**才按 ESC 关设置；按完再 OCR 确认，最多 2 下。
+
+        这个游戏里 ESC 是“打开设置”的键：没证据就按会把菜单按出来。
+        所以这里绝不盲按，也不会出现“按 3 下 → 开-关-开”最后停在菜单上。
+        """
+        for i in range(2):
+            if self._stopping():
+                return True
+            self.log("检测到设置/菜单界面"
+                     + (f"（{where}）" if where else "")
+                     + f" → 按 ESC 关掉（{i + 1}/2，有 OCR 证据才按）")
+            self.game.tap("esc")
+            self.game.sleep(0.6)
+            if not self.settings_text_evidence(where=where):
+                self.log("设置界面已关闭，继续")
+                self._settings_cleared_at = self.game.now()
+                return True
+        self._settings_cleared_at = self.game.now()
+        self.log("按了 2 下 ESC 仍读到设置文字 → 先继续（不再盲按）")
+        return True
+
+    def detect_settings_by_ocr(self, where: str = "",
+                               press: bool = True) -> bool:
+        """OCR 读到“设置/音效…”才算设置界面开着；press=True 时按 ESC 关掉。"""
+        if not self.settings_text_evidence(where=where):
             return False
-        if not self.looks_like_settings_text(text):
-            return False
-        self.log(f"OCR 读到设置界面（{text.strip()[:40]}）"
-                 + (f"（{where}）" if where else "")
-                 + " → 按 ESC 退出（有证据才按，不是盲按）")
-        self.game.tap("esc")
-        self.game.sleep(0.45)
+        if not press:
+            return True
+        self._press_esc_close_settings(where)
         return True
 
     def settings_overlay_visible(self, frame=None, force: bool = False) -> bool:
-        """画面是不是“整片变灰”的菜单/设置界面。
+        """画面是不是“整片变灰”的菜单/设置界面（**只判断，不按键**）。
 
-        默认关闭（之前误判导致乱按 ESC）；需在 detect.settings_esc 里显式打开。
-        force=True 时不看这个开关（只在本轮开始前 / 退本后这种地方用一次，
-        阈值很严：近灰≥86%、平均饱和度≤12、亮度均匀且不特别暗；
-        正常游戏画面近灰只有 2~8%，不会误判）。
+        正常游戏画面近灰只有 2~8%；这里要求 ≥ 75% 近灰 + 低饱和 + 亮度均匀，
+        不会误判。 force 参数保留兼容（以前区分两套阈值，现在不再需要）。
+        注意：这个函数只回答“像不像”，真正关菜单必须再用
+        settings_text_evidence() 找到 OCR 证据，绝不只凭变灰按 ESC。
         """
-        cfg = self.p.get("detect") or {}
-        if not force and not bool(cfg.get("settings_esc", False)):
-            return False
         m = self.gray_metrics(frame)
         if not m:
             return False
-        if force:
-            # 强制检查只在本轮开始前 / 退本后用一次：阈值比“自动 ESC”松一点，
-            # 但仍远高于正常画面（正常画面近灰只有 2~8%）。
-            gray = (m["frac"] >= 0.75 and m["sat"] <= 25.0
-                    and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
-        else:
-            gray = (m["frac"] >= 0.86 and m["sat"] <= 12.0
-                    and m["std"] <= 45.0 and 55.0 <= m["val"] <= 205.0)
+        gray = (m["frac"] >= 0.75 and m["sat"] <= 25.0
+                and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
         if gray:
             self.log(f"画面变灰：近灰 {m['frac'] * 100:.0f}% / "
                      f"饱和 {m['sat']:.0f} / 波动 {m['std']:.0f} / "
                      f"亮度 {m['val']:.0f}")
         return gray
 
+    def _recover_settings_if_visible(self, where: str = "",
+                                     frame=None,
+                                     force_probe: bool = False) -> bool:
+        """等待/挂机时兜底：画面灰到像菜单才 OCR 找证据，有证据才按 ESC。
+
+        正常彩色画面只看一眼灰度就返回，不 OCR、不按键。
+        force_probe=True：等待快超时（已经卡住）时，即使画面不够灰也 OCR 一次，
+        防止半透明菜单/浅灰场景把锚点挡住没人管（15 秒最多一次）。
+        返回 True 表示“确实关掉了一个设置界面”。
+        """
+        m = self.gray_metrics(frame)
+        if not m:
+            return False
+        # 比“自动判定”宽松一点：菜单可能是半透明的，不一定要整屏 86% 灰。
+        # 宽松只会多跑一次 OCR；真正按不按还是看 OCR 证据。
+        gray_like = (m["frac"] >= 0.75 and m["sat"] <= 25.0
+                     and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
+        if not gray_like:
+            if not force_probe:
+                return False
+            if self.game.now() - self._last_settings_text_probe < 15.0:
+                return False
+            self._last_settings_text_probe = self.game.now()
+        else:
+            # 同一个灰画面别每 0.2s 都跑一次全屏 OCR
+            if self.game.now() - self._last_settings_probe < 3.0:
+                return False
+            self._last_settings_probe = self.game.now()
+        if not self.settings_text_evidence(frame=frame, where=where):
+            if gray_like:
+                self.log(f"画面很灰（{where}）但 OCR 没读到设置文字 "
+                         "→ 不按 ESC（避免把设置菜单按出来）")
+            return False
+        return self._press_esc_close_settings(where)
+
     def clear_settings_overlay(self, where: str = "",
                                force: bool = False) -> bool:
-        """如果画面变灰（设置/菜单界面），按 ESC 退出去。返回是否处理过。"""
-        if not self.settings_overlay_visible(force=force):
+        """画面像设置/菜单时，**OCR 有证据才**按 ESC 关掉。
+
+        绝不只凭“画面变灰”按 ESC：ESC 在游戏里就是打开设置的键，
+        盲按会把菜单按出来（3.30.3 之前反复出现的卡死就是这么来的）。
+        """
+        if self._stopping():
             return False
-        # force（强制检查）只按 1 下，避免误判时把设置菜单按出来
-        tries = 1 if force else 3
-        for i in range(tries):
-            if self._stopping():
-                return True
-            self.log("检测到设置/菜单界面"
-                     + (f"（{where}）" if where else "")
-                     + f" → 按 ESC 退出（{i + 1}/3）")
-            self.game.tap("esc")
-            self.game.sleep(0.45)
-            if not self.settings_overlay_visible():
-                self.log("设置界面已退出，继续")
-                self._settings_cleared_at = self.game.now()
-                return True
-        self._settings_cleared_at = self.game.now()
-        self.log("连按 ESC 后画面还是灰的，先继续（可能不是设置界面）")
-        return True
+        visible = self.settings_overlay_visible(force=force)
+        if not visible:
+            return False
+        # 灰（或 force 的宽松判定）只是“值得看一眼”的信号，按不按看 OCR
+        if not self.settings_text_evidence(where=where):
+            if visible:
+                self.log("画面很灰，但 OCR 没读到设置文字 "
+                         "→ 不按 ESC（避免把设置按出来）")
+            return False
+        return self._press_esc_close_settings(where)
 
     def wait_scene_still(self, seconds: float = 0.8, timeout: float = 12.0,
                          diff_thresh: float = 0.015) -> bool:
@@ -1788,13 +1878,26 @@ class DungeonRunner:
 
     def wait_anchor(self, spec: dict, timeout: float, poll: float,
                     desc: str) -> bool:
-        """等某个锚点出现（连续 2 帧命中就算）。"""
+        """等某个锚点出现（连续 2 帧命中就算）。
+
+        如果等到一半被 ESC 打开了设置菜单（整屏变灰、锚点永远出不来），
+        先 OCR 找证据关掉菜单，再重新计时继续等（最多救 2 次）。
+        """
         if not (spec or {}).get("roi"):
             return False
         start = self.game.now()
         hits = 0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
+            if (frame is not None and recovered < 2
+                    and self._recover_settings_if_visible(
+                        desc, frame,
+                        force_probe=(self.game.now() - start) >= timeout * 0.6)):
+                recovered += 1
+                hits = 0
+                start = self.game.now()
+                continue
             if self.anchor_visible(spec, frame):
                 hits += 1
                 if hits >= 2:
@@ -2231,10 +2334,22 @@ class DungeonRunner:
         hits = 0
         best = -1.0
         next_log = 0.0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
             if frame is None:
                 self.game.sleep(poll)
+                continue
+            # 被 ESC 打开了设置菜单时，锚点永远识别不到：先有证据地关掉再继续
+            if (recovered < 2
+                    and self._recover_settings_if_visible(
+                        desc, frame,
+                        force_probe=(self.game.now() - start) >= timeout * 0.6)):
+                recovered += 1
+                prev = None
+                still_since = None
+                hits = 0
+                start = self.game.now()
                 continue
             diff = None if prev is None else self.frame_diff(prev, frame)
             prev = frame
@@ -2284,9 +2399,20 @@ class DungeonRunner:
         best_sim = -2.0
         best_ink = 0.0
         next_log = 0.0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
             if frame is not None:
+                # 设置菜单盖住时先关掉（OCR 有证据才按），否则永远等不到
+                if (recovered < 2
+                        and self._recover_settings_if_visible(
+                            desc, frame,
+                            force_probe=(self.game.now() - start)
+                            >= timeout * 0.6)):
+                    recovered += 1
+                    hits = 0
+                    start = self.game.now()
+                    continue
                 sim, ink = self.anchor_metrics(spec, frame)
                 best_sim = max(best_sim, sim)
                 best_ink = max(best_ink, ink)
@@ -3653,15 +3779,17 @@ class DungeonRunner:
 
         pickup_on_a = bool(farm.get("pickup_on_a", True))
         bg_warned = False
+        check_ui = bool(_detect_cfg.get("settings_esc", False))
         while not self._stopping():
             elapsed = self.game.now() - start
             # 兜底：挂机时每隔 settings_check_every 秒看一眼是不是被 ESC
-            # 打开了设置/菜单界面（整屏变灰）。正常画面只截图判断，不切界面、不按键。
-            if elapsed >= next_ui_check:
+            # 打开了设置/菜单界面。只有画面很灰才 OCR，且 **OCR 有证据才按 ESC**；
+            # 正常画面只截图判断，不切界面、不按键。
+            if check_ui and elapsed >= next_ui_check:
                 next_ui_check = elapsed + ui_every
-                last = getattr(self, "_settings_cleared_at", 0.0)
+                last = self._settings_cleared_at
                 if not last or (self.game.now() - last) >= ui_cool:
-                    self.clear_settings_overlay(f"{desc}中")
+                    self._recover_settings_if_visible(f"{desc}中")
             # 先查疲劳：farm_round 里 seconds 可能正好等于 fatigue_every，
             # 如果先判断「到点结束」就永远查不到疲劳，会死在挂机循环里。
             if watch and elapsed >= next_fatigue:
@@ -3825,6 +3953,16 @@ class DungeonRunner:
                                     f"疲劳识别异常：{type(exc).__name__}: {exc}")
                 last_msg = msg
                 if cur is not None:
+                    # OCR 会把 “-459” 读成 “-4591”（多一个 1），以前会拿错值
+                    # 直接判定“该去打BOSS了”。这里做个体检：疲劳必须在
+                    # [-最大值, +最大值] 之间，不合理就继续等下一次 OCR。
+                    if mx is None or int(mx) <= 0:
+                        last_msg = f"疲劳最大值不合理（{cur}/{mx}）→ 重试"
+                        continue
+                    if int(cur) < -int(mx) or int(cur) > int(mx):
+                        last_msg = f"疲劳数值不合理（{cur}/{mx}）→ 重试"
+                        self.log(f"疲劳 OCR 读到 {cur}/{mx}，超出范围 → 不用这次结果")
+                        continue
                     got = (cur, mx, msg)
                     break
             # 松开：光标/前台还给你
@@ -3901,13 +4039,27 @@ class DungeonRunner:
         self.game.sleep(gap)
 
         def _closed() -> bool:
-            """画面是不是已经回到点仓库之前的样子（= 面板关了）。"""
+            """画面是不是已经回到点仓库之前的样子（= 面板关了）。
+
+            世界一直在动，`before` 不一定能完全对上；所以再加一条：
+            当前画面比「刚打开仓库时」更接近「打开前」也算关了。
+            """
             if before is None:
                 return False
             cur = self.grab()
             if cur is None:
                 return False
-            return self.frame_diff(before, cur) <= 0.15
+            d_before = self.frame_diff(before, cur)
+            if d_before <= 0.15:
+                return True
+            if opened is not None:
+                d_opened = self.frame_diff(opened, cur)
+                # 只有“明显比刚打开时更接近打开前”才算关了；
+                # 不能仅因为“换成了另一个面板”就误判成关掉。
+                if (d_opened > 0.10
+                        and d_before <= min(0.20, d_opened * 0.4)):
+                    return True
+            return False
 
         for i in range(esc_times):
             # 先看面板是不是已经自己关了：关了就不再按（多按会打开设置菜单）
@@ -3922,6 +4074,11 @@ class DungeonRunner:
             self.log(f"[ESC] 放仓库后回主界面（{i + 1}/{esc_times}）")
             self.game.tap("esc")
             self.game.sleep(gap)
+            # 多按的那下可能已经把设置菜单按出来了：变灰 + OCR 有证据就关掉，
+            # 然后停止按 ESC（再按又会开开关关）。
+            if self._recover_settings_if_visible("放仓库 ESC 后"):
+                self.log("ESC 把设置菜单按出来了 → 已关掉，不再继续按")
+                break
         self.log_gray_probe("放仓库ESC后")
         self.clear_settings_overlay("放仓库后")
         self.release_focus()
@@ -4018,11 +4175,11 @@ class DungeonRunner:
         self._new_trace()
         self.log("=== 开始一轮 ===")
         self.log("[环境] " + self.env_banner())
-        # 上一轮要是把设置/菜单按出来了（整屏变灰），只提醒，不自动按 ESC
-        # （自动按 ESC 误判过好几次，宁可让你手动关一下）
+        # 上一轮要是把设置/菜单按出来了（整屏变灰），这里只提醒；
+        # 后续等待锚点时会用 OCR 找证据、有证据才按 ESC 关掉（不盲按）。
         if self.settings_overlay_visible(force=True):
-            self.log("⚠ 画面很灰（像是设置/菜单界面开着）→ 如果角色不动，"
-                     "手动按一下 ESC 关掉（程序不再自动按，避免误判）")
+            self.log("⚠ 画面很灰（像设置/菜单界面）→ 等待识别时会 OCR 确认，"
+                     "有证据才按 ESC 关掉；不会盲按")
         st = self.trace.start("本轮", 轮=self._round_no)             if self.trace is not None else None
         # 只有「前台模式 + 允许抢占」才需要一开始就切前台；
         # 混合模式只在真正点击时借一下鼠标，点完马上还回去。

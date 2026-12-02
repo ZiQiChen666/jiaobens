@@ -704,12 +704,18 @@ class CrossTab(QWidget):
             win.setMinimumWidth(220)
             win.currentIndexChanged.connect(
                 lambda _=0, idx=i: self._refresh_slot_name(idx))
+            # 记住每一行选的窗口（重启后按窗口标题恢复，避免行串位）
+            win.currentIndexChanged.connect(
+                lambda _=0: self._save_multi_slots())
             name_lbl = QLabel("角色: --")
             name_lbl.setObjectName("muted")
             name_lbl.setMinimumWidth(120)
             mapc = QComboBox()
             mapc.setMinimumWidth(200)
             mapc.setToolTip("这个窗口用哪个映射（映射在 ④ 里新建/保存）")
+            # 每一行的映射选择要保存，否则重启后全部回到第 1 个（看起来像串台）
+            mapc.currentIndexChanged.connect(
+                lambda _=0: self._save_multi_slots())
             btn = QPushButton("开始")
             btn.setFixedWidth(72)
             btn.clicked.connect(lambda _=False, idx=i: self._toggle_slot(idx))
@@ -751,7 +757,9 @@ class CrossTab(QWidget):
         row.addWidget(_hint(
             "每行可独立选映射；同一套映射可给多个窗口用。"
             "先保存好映射，再选窗口 → 开始。\n"
-            "窗口重叠的话点「自动排列（不重叠）」，否则点击可能落到别的窗口"), 1)
+            "窗口重叠时程序会临时置顶再点；如果点还是被别的窗口挡住，"
+            "会跳过这次点击并写日志（不会去隐藏别的号）——"
+            "建议在系统里把 4 个窗口错开摆放。"), 1)
         g.addLayout(row, 4, 0, 1, 8)
         return box
 
@@ -821,6 +829,44 @@ class CrossTab(QWidget):
         for i in range(len(self.multi_combos)):
             self._refresh_slot_name(i)
 
+    def _saved_multi_slots(self) -> list:
+        """读到保存的「每一行选哪个窗口 / 哪个映射」（老配置没有就是空）。"""
+        slots = (self.profile.get("cross") or {}).get("multi_slots")
+        return slots if isinstance(slots, list) else []
+
+    def _multi_slot_snapshot(self) -> list:
+        prev = self._saved_multi_slots()
+        slots = []
+        for i, combo in enumerate(getattr(self, "multi_combos", []) or []):
+            hwnd = combo.currentData()
+            title = ""
+            if hwnd:
+                try:
+                    title = win32gui.GetWindowText(int(hwnd)) or ""
+                except Exception:
+                    title = ""
+            if not title and i < len(prev):
+                # 游戏没开/窗口暂时找不到：保留上一次的窗口标题，别把配置清空
+                title = str(prev[i].get("window") or "")
+            map_name = ""
+            map_combo = self.multi_map_combos[i]
+            if map_combo.currentData() not in (None, -1):
+                map_name = map_combo.currentText()
+            slots.append({"window": title, "map": map_name})
+        return slots
+
+    def _save_multi_slots(self) -> None:
+        """把多开每行的窗口/映射记进 cross_profile，重启后不再全部回到第 1 个。"""
+        if getattr(self, "_loading", False):
+            return
+        if not getattr(self, "multi_combos", None):
+            return
+        if len(self.multi_combos) != len(getattr(self, "multi_map_combos", [])):
+            return
+        self.profile.setdefault("cross", {})["multi_slots"] = (
+            self._multi_slot_snapshot())
+        self._save()
+
     def _refresh_multi_windows(self) -> None:
         try:
             wins = df.list_windows("CreatureCurios")
@@ -829,9 +875,11 @@ class CrossTab(QWidget):
             return
         wins = sorted(wins, key=lambda item: (item[1], item[0]))
         found = {int(hwnd) for hwnd, _title in wins}
+        by_title = {str(title): int(hwnd) for hwnd, title in wins}
+        saved = self._saved_multi_slots()
         used: set = set()
-        # 第一遍：保留每行原来选的窗口（如果还在）
-        for combo in self.multi_combos:
+        # 第一遍：保留每行原来选的窗口；新的行按保存的标题恢复（防止行串位）
+        for row, combo in enumerate(self.multi_combos):
             keep = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
@@ -841,6 +889,10 @@ class CrossTab(QWidget):
                 sz = f" {cw}x{ch}" if cw > 0 else ""
                 combo.addItem(f"{title} [0x{int(hwnd):X}]{sz}", int(hwnd))
             desired = int(keep) if keep is not None else None
+            if desired is None and row < len(saved):
+                want = str(saved[row].get("window") or "")
+                if want in by_title:
+                    desired = by_title[want]
             if desired is not None and desired in found and desired not in used:
                 idx = combo.findData(desired)
                 combo.setCurrentIndex(idx if idx >= 0 else 0)
@@ -864,13 +916,17 @@ class CrossTab(QWidget):
                 self._refresh_slot_name(i)
             else:
                 self.multi_names[i].setText("角色: --")
+        if wins:
+            # 一个窗口都没找到时不要保存，免得把上次的窗口/映射清空
+            self._save_multi_slots()
 
     def _refresh_multi_mappings(self) -> None:
         combos = getattr(self, "multi_map_combos", None)
         if not combos:
             return
         maps = self._mappings()
-        for combo in combos:
+        saved = self._saved_multi_slots()
+        for row, combo in enumerate(combos):
             keep = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
@@ -883,7 +939,17 @@ class CrossTab(QWidget):
                 idx = combo.findData(keep)
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
+            else:
+                # 启动时没有当前值 → 按保存的名字恢复（不会再全部回到第 1 个）
+                want = str(saved[row].get("map") or "") if row < len(saved) else ""
+                if want:
+                    idx = combo.findText(want)
+                    if idx >= 0:
+                        combo.setCurrentIndex(idx)
             combo.blockSignals(False)
+        # 映射列表本身变了（新建/删除）也要把当前每行的选择记下来
+        if not getattr(self, "_loading", False):
+            self._save_multi_slots()
 
     def _toggle_slot(self, slot: int) -> None:
         thread = self.multi_threads.get(slot)
@@ -902,6 +968,7 @@ class CrossTab(QWidget):
                                 f"窗口 {slot + 1} 还没选游戏窗口。")
             return
         self._save_from_ui()
+        self._save_multi_slots()
         import json as _json
         profile = _json.loads(_json.dumps(self.profile))
         midx = self.multi_map_combos[slot].currentData()

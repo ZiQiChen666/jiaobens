@@ -664,6 +664,19 @@ check("多开两个窗口各用不同映射（小怪/BOSS 都不串）",
       str((_p_slot_a["farm"].get("boss_pt"),
            _p_slot_b["farm"].get("boss_pt"))))
 
+# 多开「每行选哪个映射」必须能存进配置并原样读回（否则重启全回到第 1 个）
+_p_multi = dc.normalize(build_profile())
+_p_multi["cross"]["multi_slots"] = [
+    {"window": "CreatureCurios - A", "map": "小怪A → boss1"},
+    {"window": "CreatureCurios - B", "map": "小怪B → boss2"},
+]
+_p_multi = dc.normalize(_p_multi)
+_ms = _p_multi["cross"].get("multi_slots") or []
+check("多开每行映射选择能存进配置（重启不串回第 1 个）",
+      len(_ms) == 2 and _ms[0].get("map") == "小怪A → boss1"
+      and _ms[1].get("map") == "小怪B → boss2",
+      str(_ms))
+
 print()
 if fails:
     print("FAIL:", fails)

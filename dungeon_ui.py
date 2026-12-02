@@ -907,11 +907,12 @@ class DungeonTab(QWidget):
         self.spin_sim_loose = self._dspin(0.20, 0.95, 0.60, None, 0, 0)
         self.spin_sim_loose.setSingleStep(0.05)
         row_sim.addWidget(self.spin_sim_loose)
-        self.chk_settings_esc = QCheckBox("画面变灰自动ESC（退出设置界面）")
+        self.chk_settings_esc = QCheckBox("挂机时检查设置界面（有证据才按 ESC）")
         self.chk_settings_esc.setChecked(True)
         self.chk_settings_esc.setToolTip(
-            "挂机时每 12 秒看一眼；只有「整屏变灰」才按 ESC，\n"
-            "正常画面只后台截图判断，不切窗口、不按键。")
+            "挂机时每 12 秒看一眼：只有「整屏变灰」才会去 OCR 找设置文字，\n"
+            "**真正读到设置/音效/返回游戏等文字**才按 ESC 关掉，绝不盲按。\n"
+            "（也不会再出现“多按 ESC 把设置菜单按出来”的卡死）")
         self.chk_settings_esc.toggled.connect(self._save_from_ui)
         row_sim.addWidget(self.chk_settings_esc)
         row_sim.addStretch(1)
@@ -1469,7 +1470,7 @@ class DungeonTab(QWidget):
             self.spin_sim.setValue(float(detect.get("sim", 0.80)))
             self.spin_sim_loose.setValue(float(detect.get("sim_loose", 0.60)))
             self.chk_settings_esc.setChecked(
-                bool(detect.get("settings_esc", True)))
+                bool(detect.get("settings_esc", False)))
             self.chk_pickup_on_a.setChecked(bool(farm.get("pickup_on_a", True)))
             self.spin_action_gap.setValue(float(p.get("action_gap", 1.0)))
             self.spin_rounds.setValue(int((p.get("retry") or {}).get("rounds", 0) or 0))

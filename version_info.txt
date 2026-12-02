@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 30, 3, 0),
-    prodvers=(3, 30, 3, 0),
+    filevers=(3, 30, 5, 0),
+    prodvers=(3, 30, 5, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.30.3（修副本退出多按 ESC 变灰卡住：仓库 ESC 改成有证据才按）'),
-        StringStruct('FileVersion', '3.30.3.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.30.5（修跨图多开串台：每行映射会保存；不再隐藏兄弟窗口；疲劳 OCR 越界丢弃）'),
+        StringStruct('FileVersion', '3.30.5.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.30.3.0')
+        StringStruct('ProductVersion', '3.30.5.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
