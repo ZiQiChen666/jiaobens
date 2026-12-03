@@ -1137,35 +1137,63 @@ for _old in (60.0, 64.0, 66.0):
     check(f"旧标定 {_old:.0f}s → 升级成 90s",
           _p["loop"]["fatigue_every"] == 90.0, str(_p["loop"]))
 
-# ---- BOSS 分身：勾了就打 3 只，只退本一次 ----
-p_clone = build_profile()
-p_clone["loop"] = dict(p_clone["loop"], boss_count=3, boss_seconds=10.0)
-g_clone = FakeGame(fill_time=1.0, hp_dead_after_a=8)
-logs_clone = []
-r_clone = df.DungeonRunner(g_clone, p_clone, log=logs_clone.append)
-r_clone.hp_now = lambda: 5000
-ok_clone = r_clone.boss_round()
-_clicks_clone = [a[1] for a in g_clone.actions if a[0] == "click"]
-check("打 3 只分身：BOSS 点去了 3 次",
-      len(clicks_near(g_clone.actions, PT_BOSS)) == 3,
-      str(clicks_near(g_clone.actions, PT_BOSS)))
-check("打 3 只分身：只退本一次",
-      _clicks_clone.count(tuple(round(v, 3) for v in PT_EXIT)) == 1,
-      str(_clicks_clone.count(tuple(round(v, 3) for v in PT_EXIT))))
-check("打 3 只分身：日志有「BOSS 分身 1/3」",
-      any("BOSS 分身 1/3" in l for l in logs_clone),
-      str([l for l in logs_clone if "分身" in l][:3]))
-check("打 3 只分身：本轮成功", ok_clone is True)
+# ---- BOSS 分身功能已移除：旧配置里 boss_count=3 也只打 1 只 ----
+p_old = build_profile()
+p_old["loop"] = dict(p_old["loop"], boss_count=3, boss_seconds=10.0)
+g_old = FakeGame(fill_time=1.0, hp_dead_after_a=8)
+logs_old = []
+r_old = df.DungeonRunner(g_old, p_old, log=logs_old.append)
+r_old.hp_now = lambda: 5000
+ok_old = r_old.boss_round()
+check("旧配置 boss_count=3 已失效：BOSS 点只去 1 次",
+      ok_old is True and len(clicks_near(g_old.actions, PT_BOSS)) == 1,
+      str(clicks_near(g_old.actions, PT_BOSS)))
+check("不再有「BOSS 分身」日志",
+      not any("分身" in l for l in logs_old),
+      str([l for l in logs_old if "分身" in l][:3]))
 
 p_single = build_profile()
-p_single["loop"] = dict(p_single["loop"], boss_count=1, boss_seconds=10.0)
+p_single["loop"] = dict(p_single["loop"], boss_seconds=10.0)
 g_single = FakeGame(fill_time=1.0, hp_dead_after_a=8)
 r_single = df.DungeonRunner(g_single, p_single, log=lambda _s: None)
 r_single.hp_now = lambda: 5000
 r_single.boss_round()
-check("不勾分身：BOSS 点只去 1 次",
+check("普通 BOSS：BOSS 点只去 1 次",
       len(clicks_near(g_single.actions, PT_BOSS)) == 1,
       str(clicks_near(g_single.actions, PT_BOSS)))
+
+# ---- BOSS 死亡备选：相邻两次疲劳差值 > 50 → 判定打完（只在 BOSS 点）----
+p_delta = build_profile()
+p_delta["loop"] = dict(
+    p_delta["loop"], boss_seconds=120.0, link_fatigue=False,
+    fatigue_delta_enabled=True, fatigue_delta_every=15.0,
+    fatigue_delta_kill=50)
+p_delta["farm"] = dict(p_delta["farm"], boss_hp={"roi": None, "mode": "ocr"})
+p_delta["fatigue"] = {"enabled": True, "pt": [0.10, 0.90],
+                      "roi": [0.40, 0.05, 0.20, 0.05],
+                      "hold_seconds": 0.5, "poll": 0.3, "retry": 1}
+g_delta = FakeGame()
+logs_delta = []
+r_delta = df.DungeonRunner(g_delta, p_delta, log=logs_delta.append)
+_seq_delta = iter([(-400, 1000, ""), (-500, 1000, "")])
+_delta_calls = {"n": 0}
+
+
+def _fake_fatigue(keep_attacking=False):
+    _delta_calls["n"] += 1
+    return next(_seq_delta, (None, None, "没了"))
+
+
+r_delta.fatigue_check = _fake_fatigue
+ok_delta = r_delta.fight_until_finish()
+check("BOSS 备选：疲劳 -400 → -500，差值 100 > 50 → 判定打完",
+      ok_delta is True
+      and any("差值 100 > 50" in l for l in logs_delta),
+      str(logs_delta[-4:]))
+check("BOSS 备选：15s 第一次只记基线，30s 第二次才判死（只查 2 次）",
+      _delta_calls["n"] == 2, str(_delta_calls["n"]))
+check("BOSS 备选：约 30 秒就结束，不用打满 120 秒",
+      29.0 <= g_delta.t <= 36.0, f"{g_delta.t:.1f}s")
 
 # ---- 多开喝药：血量一直读不到 → 兜底按固定间隔喝 ----
 p_fb = build_profile()
@@ -1557,13 +1585,57 @@ class _GrayGame(FakeGame):
     def grab(self):
         return self._frame
 
-_g_gray = _GrayGame(_solid_frame((128, 128, 128)))
-_r_gray2 = df.DungeonRunner(_g_gray, _p_gray, log=lambda _s: None)
+g_gray = _GrayGame(_solid_frame((128, 128, 128)))
+_r_gray2 = df.DungeonRunner(g_gray, _p_gray, log=lambda _s: None)
 _did = _r_gray2.clear_settings_overlay("自检")
-check("变灰时会按 ESC 退出（最多 3 下）",
-      _did is True and sum(1 for a in _g_gray.actions
-                           if a == ("tap", "esc")) >= 1,
-      str(_g_gray.actions))
+check("只有画面变灰、OCR 没证据 → 一下 ESC 都不按",
+      _did is False
+      and not any(a == ("tap", "esc") for a in g_gray.actions),
+      str(g_gray.actions))
+
+def _settings_ocr(data, w, h, roi):
+    arr = np.frombuffer(data, np.uint8).reshape((h, w, 4))[..., :3]
+    if int(arr.max()) - int(arr.min()) <= 8:
+        return "音效 画质 分辨率 返回游戏"
+    return ""
+
+class _MenuGame(_GrayGame):
+    client_size = (W, H)
+    def __init__(self, closes_after=1):
+        super().__init__(_solid_frame((128, 128, 128)))
+        self.settings_open = True
+        self.closes_after = max(1, int(closes_after))
+        self.esc_count = 0
+    def grab(self):
+        if self.settings_open:
+            return _solid_frame((128, 128, 128))
+        return _colorful_frame()
+    def tap(self, name):
+        super().tap(name)
+        if name == "esc":
+            self.esc_count += 1
+            if self.esc_count >= self.closes_after:
+                self.settings_open = False
+        return True
+
+_real_text_ocr = df.app.ocr_text_from_bgra
+df.app.ocr_text_from_bgra = _settings_ocr
+try:
+    g_menu = _MenuGame(closes_after=1)
+    r_menu = df.DungeonRunner(g_menu, _p_gray, log=lambda _s: None)
+    _did_menu = r_menu.clear_settings_overlay("自检")
+    check("OCR 读到设置文字 → 有证据才按 ESC，关了只按 1 下",
+          _did_menu is True and g_menu.esc_count == 1
+          and g_menu.settings_open is False,
+          f"esc={g_menu.esc_count} open={g_menu.settings_open}")
+    g_stuck = _MenuGame(closes_after=99)
+    r_stuck = df.DungeonRunner(g_stuck, _p_gray, log=lambda _s: None)
+    r_stuck.clear_settings_overlay("自检")
+    check("设置菜单关不掉 → 最多按 2 下 ESC",
+          g_stuck.esc_count == 2, f"esc={g_stuck.esc_count}")
+finally:
+    df.app.ocr_text_from_bgra = _real_text_ocr
+
 _g_col = _GrayGame(_colorful_frame())
 _r_col = df.DungeonRunner(_g_col, _p_gray, log=lambda _s: None)
 _did2 = _r_col.clear_settings_overlay("自检")

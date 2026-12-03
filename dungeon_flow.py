@@ -178,7 +178,11 @@ DEFAULT_PROFILE: dict = {
         "fatigue_every": 90.0,     # 打怪/挂机时每隔多少秒查一次疲劳（默认 90 秒 = 1 分半）
         "boss_seconds": 120.0,     # BOSS 战上限（血条一直不消失时兜底；最大 1000s）
         "default_action": "farm",  # 疲劳在中间区间时做哪个：boss / farm
-        "boss_count": 1,           # 一只副本里要打几只 BOSS（分身怪要 3 只才算过）
+        # BOSS 死亡备选：只在到达 BOSS 点后生效。打 BOSS 时每 N 秒查一次疲劳，
+        # 相邻两次差值 > delta → 认为 BOSS 已打完（防止血条/图标识别不到）。
+        "fatigue_delta_enabled": True,
+        "fatigue_delta_every": 15.0,
+        "fatigue_delta_kill": 50,
     },
     "warehouse": {
         "enabled": True,
@@ -789,7 +793,9 @@ class WinGame:
             os.makedirs(self.snapshot_dir, exist_ok=True)
             stamp = datetime.datetime.now().strftime("%H%M%S")
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)[:40]
-            img.save(os.path.join(self.snapshot_dir, f"{stamp}_{safe}.png"))
+            # 多开时 runs/ 是共用的：文件名带窗口句柄，避免几个窗口的截图混在一起
+            img.save(os.path.join(
+                self.snapshot_dir, f"{stamp}_{int(self.hwnd):X}_{safe}.png"))
             self._snapshot_count += 1
             # 每次都清一下：多开时每个线程各算各的，只靠 %20 会越攒越多
             _prune_snapshots(self.snapshot_dir)
@@ -1163,29 +1169,41 @@ class WinGame:
                     except Exception:
                         topmost_set = False
                 if not self._point_belongs_to_self(x, y):
-                    # 最后手段：临时隐藏压在上面的“兄弟游戏窗口”，点完立刻恢复
+                    # 不再隐藏兄弟游戏窗口：隐藏会让它的截图/输入全废，
+                    # 多开互相影响。直接跳过这一次，让流程自己重试。
                     cover = self._covering_root(x, y)
-                    if cover and cover != self.hwnd:
-                        try:
-                            title = win32gui.GetWindowText(cover) or ""
-                        except Exception:
-                            title = ""
-                        if "CreatureCurios" in title:
-                            try:
-                                win32gui.ShowWindow(cover, win32con.SW_HIDE)
-                                hidden_cover = cover
-                                self.sleep(0.10)
-                            except Exception:
-                                hidden_cover = 0
-                if not self._point_belongs_to_self(x, y):
+                    try:
+                        title = (win32gui.GetWindowText(cover) or "") if cover else ""
+                    except Exception:
+                        title = ""
                     self.last_error = "点击目标被其它窗口挡住"
-                    self.log(f"点击目标 ({int(x)},{int(y)}) 上压着其它窗口"
-                             "（多开重叠，置顶/隐藏后仍不行）→ 跳过这次点击，避免点错窗口")
+                    self.log(f"点击目标 ({int(x)},{int(y)}) 被其它窗口挡住"
+                             + (f"（0x{cover:X} {title[:24]}）" if cover else "")
+                             + " → 跳过这次点击（不隐藏兄弟窗口，避免影响别的号）")
+                    self._release_topmost_and_cover(topmost_set, hidden_cover)
+                    return False
+                # 真正按下鼠标之前再确认一次，并打**当前**前台/压着谁
+                try:
+                    now_fg = int(win32gui.GetForegroundWindow() or 0)
+                except Exception:
+                    now_fg = 0
+                try:
+                    real_window = bool(win32gui.IsWindow(int(self.hwnd)))
+                except Exception:
+                    real_window = False
+                cover_now = (self._covering_root(x, y)
+                             if real_window else 0)
+                if cover_now and cover_now != int(self.hwnd):
+                    self.last_error = "点击前一刻目标点被其它窗口挡住"
+                    self.log(f"点击前一刻 ({int(x)},{int(y)}) 上压着 0x{cover_now:X}"
+                             " → 跳过这次点击，避免点到别的号")
                     self._release_topmost_and_cover(topmost_set, hidden_cover)
                     return False
                 try:
                     self.log(f"[真实点击] 光标 → 屏幕({int(x)},{int(y)})，前台 "
-                             + ("本窗口" if fg == self.hwnd else f"0x{fg:X}"))
+                             + ("本窗口" if now_fg == self.hwnd
+                                else f"0x{now_fg:X}")
+                             + f" / 压着 {'本窗口' if not cover_now else f'0x{cover_now:X}'}")
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
                     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -1331,6 +1349,10 @@ class DungeonRunner:
         # 按 3.25.17 的做法，不靠画面猜：按了 M、但还没成功点到地图点
         # → 地图很可能还开着，下一次不要再按 M（再按一次会关掉）。
         self._map_assumed_open = False
+        # 设置/菜单界面：上次处理时间 + OCR 探测节流（只在画面很灰时才 OCR）
+        self._settings_cleared_at = 0.0
+        self._last_settings_probe = -999.0
+        self._last_settings_text_probe = -999.0
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -1485,76 +1507,136 @@ class DungeonRunner:
         return any(k in t for k in ("音效", "画质", "分辨率", "返回游戏",
                                     "退出游戏", "音量", "按键设置", "界面设置"))
 
-    def detect_settings_by_ocr(self, where: str = "") -> bool:
-        """OCR 看一下疲劳区域：读到“设置/音效…”才按 ESC（有证据才按）。"""
+    def settings_text_evidence(self, frame=None, where: str = "") -> str:
+        """用 OCR 找“设置/菜单真的开着”的正面证据；读到返回文字，读不到返回 ""。
+
+        只做识别、不按键。设置菜单整屏都是字，所以疲劳区域没读到时再全屏读一次
+        （只有画面很灰时才会走到这里，正常打怪不会多花 OCR 时间）。
+        """
         if not hasattr(self.game, "client_size"):   # 假窗口（自检）不做真 OCR
-            return False
+            return ""
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        rects = []
         roi = self.fatigue_roi()
-        if not roi:
-            return False
-        frame = self.grab()
-        if frame is None:
-            return False
-        w, h, data = frame
-        try:
-            rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
-            if _OCR_LOCK.acquire(timeout=2.0):
+        if roi:
+            try:
+                rects.append(app.roi_from_norm(
+                    tuple(float(v) for v in roi), w, h))
+            except Exception:
+                pass
+        # 菜单可能整屏盖住：疲劳区域认不出时再全屏认一次
+        rects.append((0, 0, w, h))
+        for rect in rects:
+            try:
+                if not _OCR_LOCK.acquire(timeout=2.0):
+                    return ""
                 try:
                     text = app.ocr_text_from_bgra(data, w, h, rect)
                 finally:
                     _OCR_LOCK.release()
-            else:
-                return False
-        except Exception:
-            return False
-        if not self.looks_like_settings_text(text):
-            return False
-        self.log(f"OCR 读到设置界面（{text.strip()[:40]}）"
-                 + (f"（{where}）" if where else "")
-                 + " → 按 ESC 退出（有证据才按，不是盲按）")
-        self.game.tap("esc")
-        self.game.sleep(0.45)
+            except Exception:
+                continue
+            if self.looks_like_settings_text(text):
+                self.log(f"OCR 读到设置/菜单文字（{text.strip()[:40]}）"
+                         + (f"（{where}）" if where else ""))
+                return text
+        return ""
+
+    def _press_esc_close_settings(self, where: str = "") -> bool:
+        """**有 OCR 证据后**才按 ESC 关设置；按完再 OCR 确认，最多 2 下。
+
+        ESC 在这个游戏里是“打开设置”的键：没证据就按会把菜单按出来。
+        """
+        for i in range(2):
+            if self._stopping():
+                return True
+            self.log("检测到设置/菜单界面"
+                     + (f"（{where}）" if where else "")
+                     + f" → 按 ESC 关掉（{i + 1}/2，有 OCR 证据才按）")
+            self.game.tap("esc")
+            self.game.sleep(0.6)
+            if not self.settings_text_evidence(where=where):
+                self.log("设置界面已关闭，继续")
+                self._settings_cleared_at = self.game.now()
+                return True
+        self._settings_cleared_at = self.game.now()
+        self.log("按了 2 下 ESC 仍读到设置文字 → 先继续（不再盲按）")
         return True
 
-    def settings_overlay_visible(self, frame=None) -> bool:
-        """画面是不是“整片变灰”的菜单/设置界面。
-
-        默认关闭（之前误判导致乱按 ESC）；需在 detect.settings_esc 里显式打开。
-        阈值很严：近灰≥86%、平均饱和度≤12、亮度均匀且不特别暗。
-        """
-        cfg = self.p.get("detect") or {}
-        if not bool(cfg.get("settings_esc", False)):
+    def detect_settings_by_ocr(self, where: str = "",
+                               press: bool = True) -> bool:
+        """OCR 读到“设置/音效…”才算设置界面开着；press=True 时按 ESC 关掉。"""
+        if not self.settings_text_evidence(where=where):
             return False
+        if not press:
+            return True
+        self._press_esc_close_settings(where)
+        return True
+
+    def settings_overlay_visible(self, frame=None, force: bool = False) -> bool:
+        """画面是不是“整片变灰”的菜单/设置界面（**只判断，不按键**）。
+
+        正常游戏画面近灰只有 2~8%；这里要求 >= 75% 近灰 + 低饱和 + 亮度均匀。
+        force 参数保留兼容（以前区分两套阈值，现在不再需要）。
+        """
         m = self.gray_metrics(frame)
         if not m:
             return False
-        gray = (m["frac"] >= 0.86 and m["sat"] <= 12.0
-                and m["std"] <= 45.0 and 55.0 <= m["val"] <= 205.0)
+        gray = (m["frac"] >= 0.75 and m["sat"] <= 25.0
+                and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
         if gray:
             self.log(f"画面变灰：近灰 {m['frac'] * 100:.0f}% / "
                      f"饱和 {m['sat']:.0f} / 波动 {m['std']:.0f} / "
                      f"亮度 {m['val']:.0f}")
         return gray
 
-    def clear_settings_overlay(self, where: str = "") -> bool:
-        """如果画面变灰（设置/菜单界面），按 ESC 退出去。返回是否处理过。"""
-        if not self.settings_overlay_visible():
+    def _recover_settings_if_visible(self, where: str = "",
+                                     frame=None,
+                                     force_probe: bool = False) -> bool:
+        """等待/挂机时兜底：画面灰到像菜单才 OCR 找证据，有证据才按 ESC。
+
+        正常彩色画面只看一眼灰度就返回，不 OCR、不按键。
+        force_probe=True：等待快超时（已经卡住）时，即使画面不够灰也 OCR 一次，
+        防止半透明菜单/浅灰场景把锚点挡住没人管（15 秒最多一次）。
+        """
+        m = self.gray_metrics(frame)
+        if not m:
             return False
-        for i in range(3):
-            if self._stopping():
-                return True
-            self.log("检测到设置/菜单界面"
-                     + (f"（{where}）" if where else "")
-                     + f" → 按 ESC 退出（{i + 1}/3）")
-            self.game.tap("esc")
-            self.game.sleep(0.45)
-            if not self.settings_overlay_visible():
-                self.log("设置界面已退出，继续")
-                self._settings_cleared_at = self.game.now()
-                return True
-        self._settings_cleared_at = self.game.now()
-        self.log("连按 ESC 后画面还是灰的，先继续（可能不是设置界面）")
-        return True
+        gray_like = (m["frac"] >= 0.75 and m["sat"] <= 25.0
+                     and m["std"] <= 55.0 and 45.0 <= m["val"] <= 210.0)
+        if not gray_like:
+            if not force_probe:
+                return False
+            if self.game.now() - self._last_settings_text_probe < 15.0:
+                return False
+            self._last_settings_text_probe = self.game.now()
+        else:
+            if self.game.now() - self._last_settings_probe < 3.0:
+                return False
+            self._last_settings_probe = self.game.now()
+        if not self.settings_text_evidence(frame=frame, where=where):
+            if gray_like:
+                self.log(f"画面很灰（{where}）但 OCR 没读到设置文字 "
+                         "→ 不按 ESC（避免把设置菜单按出来）")
+            return False
+        return self._press_esc_close_settings(where)
+
+    def clear_settings_overlay(self, where: str = "",
+                               force: bool = False) -> bool:
+        """画面像设置/菜单时，**OCR 有证据才**按 ESC 关掉。"""
+        if self._stopping():
+            return False
+        visible = self.settings_overlay_visible(force=force)
+        if not visible:
+            return False
+        if not self.settings_text_evidence(where=where):
+            self.log("画面很灰，但 OCR 没读到设置文字 "
+                     "→ 不按 ESC（避免把设置按出来）")
+            return False
+        return self._press_esc_close_settings(where)
 
     def wait_scene_still(self, seconds: float = 0.8, timeout: float = 12.0,
                          diff_thresh: float = 0.015) -> bool:
@@ -1693,13 +1775,25 @@ class DungeonRunner:
 
     def wait_anchor(self, spec: dict, timeout: float, poll: float,
                     desc: str) -> bool:
-        """等某个锚点出现（连续 2 帧命中就算）。"""
+        """等某个锚点出现（连续 2 帧命中就算）。
+
+        如果等到一半被 ESC 打开了设置菜单，先 OCR 找证据关掉，再重新计时。
+        """
         if not (spec or {}).get("roi"):
             return False
         start = self.game.now()
         hits = 0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
+            if (frame is not None and recovered < 2
+                    and self._recover_settings_if_visible(
+                        desc, frame,
+                        force_probe=(self.game.now() - start) >= timeout * 0.6)):
+                recovered += 1
+                hits = 0
+                start = self.game.now()
+                continue
             if self.anchor_visible(spec, frame):
                 hits += 1
                 if hits >= 2:
@@ -2136,10 +2230,22 @@ class DungeonRunner:
         hits = 0
         best = -1.0
         next_log = 0.0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
             if frame is None:
                 self.game.sleep(poll)
+                continue
+            # 被 ESC 打开了设置菜单时，锚点永远识别不到：先有证据地关掉再继续
+            if (recovered < 2
+                    and self._recover_settings_if_visible(
+                        desc, frame,
+                        force_probe=(self.game.now() - start) >= timeout * 0.6)):
+                recovered += 1
+                prev = None
+                still_since = None
+                hits = 0
+                start = self.game.now()
                 continue
             diff = None if prev is None else self.frame_diff(prev, frame)
             prev = frame
@@ -2189,9 +2295,20 @@ class DungeonRunner:
         best_sim = -2.0
         best_ink = 0.0
         next_log = 0.0
+        recovered = 0
         while not self._stopping() and self.game.now() - start < timeout:
             frame = self.grab()
             if frame is not None:
+                # 设置菜单盖住时先关掉（OCR 有证据才按），否则永远等不到
+                if (recovered < 2
+                        and self._recover_settings_if_visible(
+                            desc, frame,
+                            force_probe=(self.game.now() - start)
+                            >= timeout * 0.6)):
+                    recovered += 1
+                    hits = 0
+                    start = self.game.now()
+                    continue
                 sim, ink = self.anchor_metrics(spec, frame)
                 best_sim = max(best_sim, sim)
                 best_ink = max(best_ink, ink)
@@ -3220,6 +3337,25 @@ class DungeonRunner:
             and loop_fat > 0
             and bool((self.p.get("fatigue") or {}).get("enabled", True))
         )
+        # BOSS 死亡备选：只在「已经在 BOSS 点开打」的这个函数里生效；
+        # 打怪点挂机的 combat() 不会跑这里。每 delta_every 秒读一次疲劳，
+        # 相邻两次差值 > delta_kill 就认为 BOSS 打完了。
+        delta_on = bool(loop.get("fatigue_delta_enabled", True))
+        try:
+            delta_every = max(5.0, float(
+                loop.get("fatigue_delta_every", 15.0) or 15.0))
+        except (TypeError, ValueError):
+            delta_every = 15.0
+        try:
+            delta_kill = max(1, int(
+                loop.get("fatigue_delta_kill", 50) or 50))
+        except (TypeError, ValueError):
+            delta_kill = 50
+        if delta_on and (not (self.p.get("fatigue") or {}).get(
+                "enabled", True) or not self.fatigue_roi()):
+            self.log("BOSS 死亡备选（疲劳差值）：没开疲劳检测 / 没框疲劳区域 "
+                     "→ 这条备选不起作用")
+            delta_on = False
 
         if self._map_assumed_open:
             self.log("地图还开着（上一次点击没生效）→ 不开打，先退出去重新寻路")
@@ -3235,6 +3371,10 @@ class DungeonRunner:
         self.log(f"开始打怪（上限 {seconds:.0f}s；"
                  + ("BOSS 血量图标没了就算打完）" if (hp_spec or {}).get("roi")
                     else "没框 BOSS 血量图标，只能按时间停）"))
+        if delta_on:
+            self.log(f"BOSS 死亡备选：每 {delta_every:.0f}s 查一次疲劳，"
+                     f"相邻两次差值 > {delta_kill} 也算打完"
+                     "（只在 BOSS 点生效）")
         self._hp_seen = False
         self._hp_ocr_at = -1.0
         self._hp_ocr_visible = True
@@ -3275,6 +3415,9 @@ class DungeonRunner:
         start = self.game.now()
         next_s1 = next_s2 = 0.0
         next_potion = next_hp = next_fatigue = next_check = 0.0
+        next_delta_fatigue = delta_every
+        prev_delta_fatigue = None
+        death_reason = "按时间停"
         next_beat = 0.0
         next_pickup = pickup_every
         next_timer_potion = 0.0
@@ -3383,30 +3526,59 @@ class DungeonRunner:
                     self.log(f"BOSS 血量图标不见了（{misses}/{need_miss}）{extra}")
                     if misses >= need_miss:
                         self.log(f"BOSS 血量图标连续 {misses} 次不见 → 判定打完")
+                        death_reason = "BOSS 死了"
                         try:
                             self.game.snapshot("boss_dead")
                         except Exception:
                             pass
                         break
 
-            if watch_fatigue and elapsed >= next_fatigue:
-                next_fatigue = elapsed + loop_fat
+            due_link = watch_fatigue and elapsed >= next_fatigue
+            due_delta = delta_on and elapsed >= next_delta_fatigue
+            if due_link or due_delta:
+                if due_link:
+                    next_fatigue = elapsed + loop_fat
+                if due_delta:
+                    next_delta_fatigue = elapsed + delta_every
                 current, maximum, _msg = self.fatigue_check(keep_attacking=True)
                 if current is not None:
-                    low, high = self.fatigue_limits()
-                    self.log(f"打怪中查疲劳 {current}/{maximum}"
-                             f"（下限 {low} / 上限 {high}）")
-                    if current > high:
-                        # 涨到上限：这轮 BOSS 收尾（拾取 → 退本），下一轮回打怪点
-                        self.log(f"疲劳 {current} > 上限 {high} → 这轮 BOSS 收尾，"
-                                 "下一轮回打怪点打小怪")
-                        break
+                    if due_delta:
+                        if prev_delta_fatigue is None:
+                            self.log(f"[BOSS备选] 记下第一次疲劳 {current}/{maximum}"
+                                     f"（之后每 {delta_every:.0f}s 对比一次，"
+                                     f"差值 > {delta_kill} 算打完）")
+                        else:
+                            diff = abs(int(current) - int(prev_delta_fatigue))
+                            self.log(f"[BOSS备选] 疲劳 {prev_delta_fatigue}/{maximum} → "
+                                     f"{current}/{maximum}，差值 {diff}")
+                            if diff > delta_kill:
+                                self.log(f"疲劳差值 {diff} > {delta_kill} → "
+                                         "判定 BOSS 已打完")
+                                death_reason = "疲劳差值"
+                                try:
+                                    self.game.snapshot("boss_dead_fatigue")
+                                except Exception:
+                                    pass
+                                break
+                        prev_delta_fatigue = int(current)
+                    if due_link:
+                        low, high = self.fatigue_limits()
+                        self.log(f"打怪中查疲劳 {current}/{maximum}"
+                                 f"（下限 {low} / 上限 {high}）")
+                        if current > high:
+                            # 涨到上限：这轮 BOSS 收尾（拾取 → 退本），下一轮回打怪点
+                            self.log(f"疲劳 {current} > 上限 {high} → 这轮 BOSS 收尾，"
+                                     "下一轮回打怪点打小怪")
+                            death_reason = "疲劳到上限"
+                            break
+                elif due_delta:
+                    self.log("[BOSS备选] 这次疲劳没读到 → 跳过，不算差值")
 
             self.game.sleep(interval)
         self.stop_ocr_worker()
         if st is not None:
             st.ok(用时=round(self.game.now() - start, 0),
-                  判死=("BOSS 死了" if misses >= need_miss else "按时间停"))
+                  判死=death_reason)
         return True
 
     def run_loops(self) -> bool:
@@ -3520,11 +3692,12 @@ class DungeonRunner:
 
         pickup_on_a = bool(farm.get("pickup_on_a", True))
         bg_warned = False
+        check_ui = bool(_detect_cfg.get("settings_esc", False))
         while not self._stopping():
             elapsed = self.game.now() - start
             # 兜底：挂机时每隔 settings_check_every 秒看一眼是不是被 ESC
-            # 打开了设置/菜单界面（整屏变灰）。正常画面只截图判断，不切界面、不按键。
-            if elapsed >= next_ui_check:
+            # 打开了设置/菜单界面。变灰只是信号，OCR 有证据才按 ESC。
+            if check_ui and elapsed >= next_ui_check:
                 next_ui_check = elapsed + ui_every
                 last = getattr(self, "_settings_cleared_at", 0.0)
                 if not last or (self.game.now() - last) >= ui_cool:
@@ -3692,6 +3865,15 @@ class DungeonRunner:
                                     f"疲劳识别异常：{type(exc).__name__}: {exc}")
                 last_msg = msg
                 if cur is not None:
+                    # OCR 会把 “-459” 读成 “-4591”（多一个 1），以前会拿错值
+                    # 直接判定“该去打BOSS了”。范围外就丢弃，继续等下次 OCR。
+                    if mx is None or int(mx) <= 0:
+                        last_msg = f"疲劳最大值不合理（{cur}/{mx}）→ 重试"
+                        continue
+                    if int(cur) < -int(mx) or int(cur) > int(mx):
+                        last_msg = f"疲劳数值不合理（{cur}/{mx}）→ 重试"
+                        self.log(f"疲劳 OCR 读到 {cur}/{mx}，超出范围 → 不用这次结果")
+                        continue
                     got = (cur, mx, msg)
                     break
             # 松开：光标/前台还给你
@@ -3893,10 +4075,6 @@ class DungeonRunner:
         勾了「引路宏」时，进本 + 跑到 BOSS 这段改播放录制的鼠标宏，
         不再依赖地图点位；宏跑完若没看到 BOSS 身形，可选择回退到地图点位。
         """
-        loop_cfg = self.p.get("loop") or {}
-        kills = max(1, min(9, int(loop_cfg.get("boss_count", 1) or 1)))
-        if kills > 1:
-            self.log(f"本副本要打 {kills} 只 BOSS（分身怪）")
         if self.nav_macro_enabled():
             self.log("用引路宏导航（鼠标宏）：进本/跑向 BOSS 不再点地图")
             if not self.play_nav_macro():
@@ -3912,13 +4090,13 @@ class DungeonRunner:
                         matcher=self.boss_body_visible,
                         still_seconds=float(
                             spec.get("still_seconds", 0.8) or 0.8)):
-                    if not self._fight_clones(kills, at_boss=True):
+                    if not self.fight_until_finish():
                         return self._failed("BOSS 点打怪失败")
                 elif self.nav_macro().get("fallback", False):
                     self.log("引路宏没识别到 BOSS 身形 → 回退到地图点位")
                     if not self.enter_dungeon():
                         return self._failed("进副本失败")
-                    if not self._fight_clones(kills):
+                    if not self.run_loops():
                         return self._failed("BOSS 点打怪失败")
                 else:
                     # 宏跑完人已经在副本里：先兜底退出去，
@@ -3932,7 +4110,7 @@ class DungeonRunner:
                     return self._failed("引路宏没到 BOSS（已尝试退出副本）")
             else:
                 self.log("没框 BOSS 身形 → 引路宏跑完直接开打")
-                if not self._fight_clones(kills, at_boss=True):
+                if not self.fight_until_finish():
                     return self._failed("BOSS 点打怪失败")
         else:
             st_in = self.trace.start("进本") if self.trace is not None else None
@@ -3941,7 +4119,7 @@ class DungeonRunner:
                 (st_in.ok() if ok_in else st_in.fail("进本失败", 结果="没进本"))
             if not ok_in:
                 return self._failed("进副本失败")
-            if not self._fight_clones(kills):
+            if not self.run_loops():
                 return self._failed("BOSS 点打怪失败")
         self.loot_before_exit()
         st_exit = self.trace.start("退出") if self.trace is not None else None
@@ -3961,22 +4139,6 @@ class DungeonRunner:
                 (st_wh.ok() if ok_wh else st_wh.fail("放仓库失败"))
             if not ok_wh:
                 return self._failed("放入仓库失败")
-        return True
-
-    def _fight_clones(self, kills: int, at_boss: bool = False) -> bool:
-        """打 kills 只 BOSS（分身怪要打完 3 只才算通过副本）。"""
-        kills = max(1, min(9, int(kills or 1)))
-        for i in range(1, kills + 1):
-            if self._stopping():
-                return False
-            if kills > 1:
-                self.log(f"—— BOSS 分身 {i}/{kills} ——")
-            if i == 1 and at_boss:
-                ok = self.fight_until_finish()
-            else:
-                ok = self.run_loops()      # 回地图重新点 BOSS 点，再打下一只
-            if not ok:
-                return False
         return True
 
     def _failed(self, reason: str) -> bool:

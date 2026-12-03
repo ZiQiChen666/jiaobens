@@ -36,7 +36,6 @@ def default_profile() -> dict:
     p["mount"]["enabled"] = True       # 和副本流程一样：每次寻路前检查骑乘
     p["allow_grab"] = True             # 用鼠标宏 → 必须允许借鼠标/前台
     p["input_mode"] = "hybrid"
-    p["loop"]["boss_count"] = 1
     p["loop"]["until_fatigue_high"] = True   # 打BOSS直到疲劳>上限才回图2
     p["loop"]["max_boss_reps"] = 20          # 防止读不到疲劳/一直不涨时无限循环
     p["retry"] = {"rounds": 0, "gap": 5.0, "max_fail": 3}
@@ -103,14 +102,15 @@ def _norm_steps(steps) -> list:
 
 MAPPING_SECTIONS = ("farm", "enter", "exit", "mount")
 MAPPING_CROSS_KEYS = ("farm_points", "farm_index", "go_steps", "back_steps")
-MAPPING_LOOP_KEYS = ("boss_seconds", "boss_count")
+MAPPING_LOOP_KEYS = ("boss_seconds", "fatigue_delta_enabled",
+                     "fatigue_delta_every", "fatigue_delta_kill")
 
 
 def mapping_snapshot(p: dict) -> dict:
     """把「当前这套标定」拍个快照，存到一个映射里。
 
     包含：图2 小怪列表/当前项、图1 BOSS 点+身形+血量、去/回程路径、
-    进本/退本点位与区域、骑乘标定、BOSS 时长/分身数。
+    进本/退本点位与区域、骑乘标定、BOSS 时长/疲劳差值判死参数。
     """
     p = p or {}
     crop = p.get("cross") or {}
@@ -657,7 +657,6 @@ class CrossRunner(df.DungeonRunner):
     def trip_to_boss(self) -> bool:
         crop = self.cross()
         loop = self.p.get("loop") or {}
-        kills = max(1, min(9, int(loop.get("boss_count", 1) or 1)))
         go_steps = list(crop.get("go_steps") or [])
         back_steps = list(crop.get("back_steps") or [])
         has_enter = any(str(s.get("type")) == "enter"
@@ -692,7 +691,7 @@ class CrossRunner(df.DungeonRunner):
         reps = 0
         while not self._stopping():
             reps += 1
-            if not self._fight_clones(kills):
+            if not self.run_loops():
                 return self._failed("图1 打BOSS失败")
             self.loot_before_exit()
             if bool(crop.get("auto_exit", True)) and not has_exit:

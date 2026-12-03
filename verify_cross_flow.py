@@ -535,7 +535,7 @@ def _boss_runner(until_high=True, fatigue_seq=None, reps=5, warehouse=True):
         calls["exit"] += 1
         return True
 
-    def _fight(k, at_boss=False):
+    def _fight(*_args, **_kwargs):
         calls["fight"] += 1
         return True
 
@@ -543,7 +543,7 @@ def _boss_runner(until_high=True, fatigue_seq=None, reps=5, warehouse=True):
         calls["deposit"] += 1
         return True
 
-    r._fight_clones = _fight
+    r.run_loops = _fight
     r.enter_dungeon = _enter
     r.exit_dungeon = _exit
     r.deposit_to_warehouse = _deposit

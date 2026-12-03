@@ -800,24 +800,28 @@ class DungeonTab(QWidget):
         row_pt.addStretch(1)
         g.addLayout(row_pt, 8, 0, 1, 4)
 
-        row_clone = QHBoxLayout()
-        self.chk_boss_clone = QCheckBox("BOSS 有分身（打完继续打下一只）")
-        self.chk_boss_clone.setToolTip(
-            "有些 BOSS 是 3 个分身，打完全部才算通关；不勾就是打完一只直接退本"
-        )
-        self.chk_boss_clone.toggled.connect(self._save_from_ui)
-        row_clone.addWidget(self.chk_boss_clone)
-        row_clone.addWidget(QLabel("一共打"))
-        self.spin_boss_count = QSpinBox()
-        self.spin_boss_count.setRange(2, 9)
-        self.spin_boss_count.setValue(3)
-        self.spin_boss_count.setFixedWidth(60)
-        self.spin_boss_count.setSuffix(" 只")
-        self.spin_boss_count.valueChanged.connect(self._save_from_ui)
-        row_clone.addWidget(self.spin_boss_count)
-        row_clone.addWidget(_hint("（不勾就按普通 BOSS：打完直接退出副本）"), 1)
-        row_clone.addStretch(1)
-        g.addLayout(row_clone, 9, 0, 1, 4)
+        row_delta = QHBoxLayout()
+        self.chk_fatigue_delta = QCheckBox("BOSS 死亡备选：打怪时查疲劳差值")
+        self.chk_fatigue_delta.setChecked(True)
+        self.chk_fatigue_delta.setToolTip(
+            "只在到达 BOSS 点开打后生效：每 N 秒点一次疲劳图标；"
+            "相邻两次疲劳值差值 > 设定值 → 认为 BOSS 已经打完。"
+            "作为血条/图标判死的备选，防止识别不到血条一直打到超时。")
+        self.chk_fatigue_delta.toggled.connect(self._save_from_ui)
+        row_delta.addWidget(self.chk_fatigue_delta)
+        row_delta.addWidget(QLabel("每"))
+        self.spin_fatigue_delta_every = self._dspin(5.0, 120.0, 15.0, None, 0, 0)
+        row_delta.addWidget(self.spin_fatigue_delta_every)
+        row_delta.addWidget(QLabel("查一次，前后差值 >"))
+        self.spin_fatigue_delta_kill = QSpinBox()
+        self.spin_fatigue_delta_kill.setRange(1, 1000)
+        self.spin_fatigue_delta_kill.setValue(50)
+        self.spin_fatigue_delta_kill.setFixedWidth(70)
+        self.spin_fatigue_delta_kill.valueChanged.connect(self._save_from_ui)
+        row_delta.addWidget(self.spin_fatigue_delta_kill)
+        row_delta.addWidget(_hint("算打完（只在 BOSS 点生效）"), 1)
+        row_delta.addStretch(1)
+        g.addLayout(row_delta, 9, 0, 1, 4)
 
         # ---------- BOSS / 打怪 循环 ----------
         self.chk_link = QCheckBox("打怪点挂机 ↔ 打BOSS 联动（按疲劳切换）")
@@ -904,11 +908,11 @@ class DungeonTab(QWidget):
         self.spin_sim_loose = self._dspin(0.20, 0.95, 0.60, None, 0, 0)
         self.spin_sim_loose.setSingleStep(0.05)
         row_sim.addWidget(self.spin_sim_loose)
-        self.chk_settings_esc = QCheckBox("画面变灰自动ESC（退出设置界面）")
+        self.chk_settings_esc = QCheckBox("挂机时检查设置界面（有证据才按 ESC）")
         self.chk_settings_esc.setChecked(True)
         self.chk_settings_esc.setToolTip(
-            "挂机时每 12 秒看一眼；只有「整屏变灰」才按 ESC，\n"
-            "正常画面只后台截图判断，不切窗口、不按键。")
+            "挂机时每 12 秒看一眼：只有「整屏变灰」才会去 OCR 找设置文字，"
+            "真正读到设置/音效/返回游戏等文字才按 ESC 关掉，绝不盲按。")
         self.chk_settings_esc.toggled.connect(self._save_from_ui)
         row_sim.addWidget(self.chk_settings_esc)
         row_sim.addStretch(1)
@@ -1443,9 +1447,12 @@ class DungeonTab(QWidget):
                 float(loop.get("boss_seconds", farm.get("seconds", 120.0)) or 120.0)
             )
             self.spin_hp.setValue(int(farm.get("hp_threshold", 0) or 0))
-            _boss_count = int(loop.get("boss_count", 1) or 1)
-            self.chk_boss_clone.setChecked(_boss_count > 1)
-            self.spin_boss_count.setValue(max(2, min(9, _boss_count)))
+            self.chk_fatigue_delta.setChecked(
+                bool(loop.get("fatigue_delta_enabled", True)))
+            self.spin_fatigue_delta_every.setValue(
+                float(loop.get("fatigue_delta_every", 15.0) or 15.0))
+            self.spin_fatigue_delta_kill.setValue(
+                int(loop.get("fatigue_delta_kill", 50) or 50))
             self.chk_potion_timer.setChecked(
                 bool(farm.get("potion_timer_enabled", False)))
             self.spin_potion_timer.setValue(
@@ -1466,7 +1473,7 @@ class DungeonTab(QWidget):
             self.spin_sim.setValue(float(detect.get("sim", 0.80)))
             self.spin_sim_loose.setValue(float(detect.get("sim_loose", 0.60)))
             self.chk_settings_esc.setChecked(
-                bool(detect.get("settings_esc", True)))
+                bool(detect.get("settings_esc", False)))
             self.chk_pickup_on_a.setChecked(bool(farm.get("pickup_on_a", True)))
             self.spin_action_gap.setValue(float(p.get("action_gap", 1.0)))
             self.spin_rounds.setValue(int((p.get("retry") or {}).get("rounds", 0) or 0))
@@ -1633,8 +1640,9 @@ class DungeonTab(QWidget):
             "rest_text": self.edit_rest_text.text().strip() or "休息",
         })
         p.setdefault("loop", {}).update({
-            "boss_count": (int(self.spin_boss_count.value())
-                           if self.chk_boss_clone.isChecked() else 1),
+            "fatigue_delta_enabled": bool(self.chk_fatigue_delta.isChecked()),
+            "fatigue_delta_every": float(self.spin_fatigue_delta_every.value()),
+            "fatigue_delta_kill": int(self.spin_fatigue_delta_kill.value()),
             "boss_seconds": float(self.spin_seconds.value()),
             "fatigue_every": float(self.spin_fatigue_every.value()),
             "link_fatigue": bool(self.chk_link.isChecked()),
