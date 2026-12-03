@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.29.6"
+APP_VERSION = "3.29.7"
 APP_VERSION_DATE = "2026-12-03"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 

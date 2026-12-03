@@ -1384,6 +1384,7 @@ class DungeonRunner:
         self._entry_fatigue = None
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
         self._fatigue_fail = 0                # 连续多少次没读到疲劳
+        self._map_confirmed = False           # 最近一次开图是否已 OCR 确认地图开着
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
@@ -2203,20 +2204,29 @@ class DungeonRunner:
         except Exception:
             return True
 
-    def _map_looks_open(self) -> bool:
-        """地图是不是本来就开着（只看地图那一小块 OCR，不全屏）。
+    # 只有「地图面板」才有的字（世界画面的任务追踪栏里也可能有
+    # 「当前位置」「传送门」，所以不能只靠它们判断）
+    MAP_PANEL_KEYS = ("说明", "危险区域", "自动寻路")
 
-        只在「开图前」调用一次，开销很小；认不出就返回 False（照常按 M）。
+    def _map_looks_open(self) -> Optional[bool]:
+        """地图面板是不是开着（只看地图那一小块 OCR，不全屏）。
+
+        返回三态：
+          True  = 确认是地图面板（有「地图」标题 + 说明/危险区域这类栏目名）；
+          False = 读到了文字，但明显不是地图（世界画面）；
+          None  = **一个字都没读到**（截图失败/OCR 没起来）→ 无法判断，
+                  调用方按“不拦”处理，保持原来的行为。
+        只有看到「当前位置 / 传送门」不算地图（世界画面的任务追踪栏里也有）。
         """
         try:
             txt = self.ocr_map_text().strip().replace(chr(10), " ")
         except Exception:
+            return None
+        if not txt.strip():
+            return None
+        if "地图" not in txt:
             return False
-        if not txt:
-            return False
-        # 地图开着时这些字一定在；世界画面里不会有「当前位置/传送门/危险区域」
-        return any(k in txt for k in ("当前位置", "当前所在", "自动寻路",
-                                      "传送门", "危险区域"))
+        return any(k in txt for k in self.MAP_PANEL_KEYS)
 
     def open_map(self) -> bool:
         """开地图（3.25.17 的做法：抢前台 → 按 M → 等一下 → 返回）。
@@ -2236,7 +2246,8 @@ class DungeonRunner:
         with _INPUT_LOCK:
             # 先看地图是不是**本来就开着**（上一轮没关、或者玩家手动开着）。
             # 开着还按 M = 把地图关掉，接着点地图点就点在世界里 → 角色不走。
-            if not self._map_assumed_open and self._map_looks_open():
+            pre = self._map_looks_open()
+            if not self._map_assumed_open and pre is True:
                 self.log(f"地图本来就是开着的（没按「{key}」）→ 直接点地图点")
                 self._map_assumed_open = True
                 self._last_map_frame = self.grab()
@@ -2258,8 +2269,14 @@ class DungeonRunner:
                 if st is not None:
                     st.fail("没抢到前台", 前台=False, 现在前台=now_fg)
                 return False
+            # 按 M 之前记一下「地图是不是已经开着」。如果已经开着，按 M 会把它
+            # **关掉**（日志里就是这个：按M后只变了 0.07，接着点地图点全落在
+            # 世界里 → 看起来就是“点到地图外面去了”）。
+            was_open = bool(pre)
             self.log(f"按「{key}」开地图"
-                     f"（窗口 {getattr(self.game, 'client_size', '?')}）")
+                     f"（窗口 {getattr(self.game, 'client_size', '?')}）"
+                     + ("　⚠ 按之前地图看起来已经开着，这一下可能会关掉它"
+                        if was_open else ""))
             before = self.grab()
             self.game.tap(key)          # 抢到前台就立刻按，别拖
             self._map_assumed_open = True
@@ -2279,12 +2296,48 @@ class DungeonRunner:
                 hint = "画面几乎没变（M 可能被吃掉了）"
             else:
                 hint = "分不清（可能开了也可能只是世界在动）"
+            # 关键：确认地图**真的开着**才让外点地图点；没确认就再按一次 M。
+            # 日志里 01:27 那次就是 M 被吃掉（只变 0.07），然后照样把点击落到
+            # 世界画面里 —— 看到的就是“点到地图外面去了”。
+            confirmed = self._map_looks_open()
+            if confirmed is None:
+                # 读不到字（截图失败/OCR 未起）→ 无法判断，保持原行为
+                hint += " / OCR 没读到文字，跳过确认"
+                self._map_confirmed = True
+            elif confirmed:
+                hint += " / OCR 确认地图已开"
+                self._map_confirmed = True
+            else:
+                # 明确读到“世界画面” → M 被吃掉了，再按一次
+                self.log("按 M 后 OCR 读到的是世界画面（M 可能被吃掉了）→ 再按一次")
+                self.game.sleep(0.4)
+                self.game.tap(key)
+                self.game.sleep(0.8)
+                confirmed = self._map_looks_open()
+                if st is not None:
+                    st.metric(第二次按M=True, 确认地图=confirmed)
+                if confirmed:
+                    self.log("再按一次后确认地图已开")
+                    hint += " / 第二次按 M 确认地图已开"
+                    self._map_confirmed = True
+                elif confirmed is None:
+                    self._map_confirmed = True
+                else:
+                    hint += " / 两次都没确认到地图（这次不点地图点，免得点到世界里）"
+                    self._map_confirmed = False
             self.log(f"[开图] 按M后画面变化 {diff:.2f}（{hint}）；"
                      f"之后 0.25s 又变化 {still:.3f}")
             self._last_map_frame = after2
             if st is not None:
-                st.ok(diff=round(diff, 3), still=round(still, 3), hint=hint,
-                      按M=True)
+                (st.ok if self._map_confirmed else st.fail)(
+                    diff=round(diff, 3), still=round(still, 3), hint=hint,
+                    按M=True, 确认地图=self._map_confirmed)
+            if self._map_confirmed is False:
+                self._map_assumed_open = False
+                self._last_map_frame = None
+                self.log("两次按 M 都没能打开地图 → 这一次不点地图点位"
+                         "（避免点到地图外面/世界里）")
+                return False
             return True
 
     def recover_ui(self, reason: str = "") -> None:
@@ -2559,10 +2612,13 @@ class DungeonRunner:
                 fr1 = self.grab()
                 self.game.sleep(0.6)
                 fr2 = self.grab()
-                d1 = (self.frame_diff(map_ref, fr1)
-                      if map_ref is not None and fr1 is not None else -1.0)
-                d2 = (self.frame_diff(map_ref, fr2)
-                      if map_ref is not None and fr2 is not None else -1.0)
+                # 参考帧：优先用“点之前”的截图；拿不到就用点完 0.6s 那帧，
+                # 这样即使开图阶段没留下参考帧，也还是能判断“有没有走动”。
+                ref = map_ref if map_ref is not None else fr1
+                d1 = (self.frame_diff(ref, fr1)
+                      if ref is not None and fr1 is not None else -1.0)
+                d2 = (self.frame_diff(ref, fr2)
+                      if ref is not None and fr2 is not None else -1.0)
                 moved = "角色应该在走（画面变了）" if d2 >= 0.10 else (
                     "画面几乎没变 → 这一下可能没生效（点空了/在后台）")
                 self.log(f"[寻路] 点完 0.6s 变化 {d1:.2f} / 1.2s {d2:.2f} → {moved}")

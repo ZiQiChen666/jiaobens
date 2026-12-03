@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 29, 6, 0),
-    prodvers=(3, 29, 6, 0),
+    filevers=(3, 29, 7, 0),
+    prodvers=(3, 29, 7, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.6（修疲劳读不到就一直挂机死等；修地图本来就开着还按 M 把地图关掉）'),
-        StringStruct('FileVersion', '3.29.6.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.7（开图必须确认地图真的打开才点地图点，修“点到地图外面”；撤回误判任务栏）'),
+        StringStruct('FileVersion', '3.29.7.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.29.6.0')
+        StringStruct('ProductVersion', '3.29.7.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

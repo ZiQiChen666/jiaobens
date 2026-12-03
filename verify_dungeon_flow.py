@@ -319,6 +319,9 @@ def _fake_full(self, frame=None):
     return "该位置无法到达 2星痕旧梦 赤砂荒原" if self.game.unreachable else ""
 
 
+# 这个用例只测「点击后诊断」：开图直接放行，别让开图确认干扰
+_orig_open_map = df.DungeonRunner.open_map
+df.DungeonRunner.open_map = lambda self: True
 df.DungeonRunner.ocr_map_text = _fake_full
 try:
     p_un = build_profile()
@@ -345,6 +348,7 @@ try:
           g_un2.click_count == 1, str(g_un2.click_count))
 finally:
     df.DungeonRunner.ocr_map_text = _real_full
+    df.DungeonRunner.open_map = _orig_open_map
 
 # ---- 5c) 「寻路没到 BOSS」兜底：打很久疲劳涨幅很小/为负 → 重新点 BOSS 点 ----
 anc_p = build_profile()
@@ -479,44 +483,84 @@ r_ff2.combat(25.0, desc="打怪点挂机", action="farm")
 check("只连续失败 2 次 → 不切分支（还继续挂机）",
       r_ff2._switch_to is None, repr(r_ff2._switch_to))
 
-# ---- 5f) 地图本来就开着 → 不要再按 M（按了会关掉地图）---------------
-class _MapOpenGame(FakeGame):
-    """把地图区域 OCR 设成「地图开着」的样子，并记录按了几次 M。"""
+# ---- 5f) 开图确认：不能把世界画面当成地图（这是“点到地图外面”的根因）----
+class _MapGame(FakeGame):
+    """按 M 会开关地图；ocr_map_text 按「地图是否真的开着」返回不同文字。"""
 
-    def __init__(self):
+    def __init__(self, open_at_start=False):
         super().__init__()
+        self.map_open = bool(open_at_start)
         self.m_taps = 0
 
     def tap(self, name):
         if str(name) == "m":
             self.m_taps += 1
+            self.map_open = not self.map_open
         return super().tap(name)
 
 
+def _map_text_of(self, frame=None):
+    g = self.game
+    if getattr(g, "map_open", False):
+        return "地图 说明 当前位置 传送门 危险区域"      # 真·地图面板
+    if getattr(g, "show_taskbar", True):
+        return "说明 当前位置 冰川里的另一副模样 传送门 危险区域 任务目标"
+    return ""
+
+
 _orig_map_text = df.DungeonRunner.ocr_map_text
-df.DungeonRunner.ocr_map_text = lambda self, frame=None: (
-    "地图 说明 当前位置 传送门 危险区域")
+_orig_ensure_fg = df.DungeonRunner._ensure_foreground_strict
+df.DungeonRunner.ocr_map_text = _map_text_of
+df.DungeonRunner._ensure_foreground_strict = lambda self: True
 try:
-    g_mo = _MapOpenGame()
+    # ① 地图本来就开着 → 一次 M 都不按（按了会关掉，接着点就点到世界里）
+    g_mo = _MapGame(open_at_start=True)
     r_mo = df.DungeonRunner(g_mo, build_profile(), log=lambda _s: None)
     _ok_mo = r_mo.open_map()
-finally:
-    df.DungeonRunner.ocr_map_text = _orig_map_text
-check("地图本来就开着 → 不再按 M（直接点地图点）",
-      _ok_mo is True and g_mo.m_taps == 0, f"m_taps={g_mo.m_taps}")
-check("本来开着时也标记成「地图已开」",
-      r_mo._map_assumed_open is True, repr(r_mo._map_assumed_open))
+    check("地图本来就开着 → 一次 M 都不按（避免把地图关掉）",
+          _ok_mo is True and g_mo.m_taps == 0 and g_mo.map_open is True,
+          f"m_taps={g_mo.m_taps} open={g_mo.map_open}")
 
-# 地图没开（OCR 只看得到世界）→ 照常按 M
-df.DungeonRunner.ocr_map_text = lambda self, frame=None: "获得了【冰牙鲨胸骨】"
-try:
-    g_mc = _MapOpenGame()
+    # ② 地图没开 → 按 1 次 M 打开并确认
+    g_mc = _MapGame(open_at_start=False)
     r_mc = df.DungeonRunner(g_mc, build_profile(), log=lambda _s: None)
     _ok_mc = r_mc.open_map()
+    check("地图没开着 → 按 1 次 M 打开并确认",
+          _ok_mc is True and g_mc.m_taps == 1 and r_mc._map_confirmed is True,
+          f"m_taps={g_mc.m_taps} confirmed={r_mc._map_confirmed}")
+
+    # ③ 只有任务栏的「当前位置/传送门」（没有「地图」标题）→ 不算地图开着
+    g_tk = _MapGame(open_at_start=False)
+    r_tk = df.DungeonRunner(g_tk, build_profile(), log=lambda _s: None)
+    _tk = r_tk._map_looks_open()
+    check("只有任务栏的「当前位置/传送门」→ 不算地图开着",
+          _tk is False, repr(_tk))
+
+    # ④ 按 M 完全没反应（M 被吃掉）→ 再补按一次，仍然不行就不点地图点
+    class _DeadKeyGame(_MapGame):
+        def tap(self, name):
+            if str(name) == "m":
+                self.m_taps += 1
+                return True          # 按了但游戏不理
+            return super().tap(name)
+
+    g_dk = _DeadKeyGame(open_at_start=False)
+    r_dk = df.DungeonRunner(g_dk, build_profile(), log=lambda _s: None)
+    _ok_dk = r_dk.open_map()
+    check("M 被吃掉（按了地图没开）→ 补按一次，仍不行就不点地图点",
+          _ok_dk is False and g_dk.m_taps == 2,
+          f"ok={_ok_dk} m_taps={g_dk.m_taps}")
+
+    # ⑤ 截图/OCR 一个字都读不到 → 无法判断，保持原行为（不拦）
+    g_none = _MapGame(open_at_start=False)
+    g_none.show_taskbar = False
+    r_none = df.DungeonRunner(g_none, build_profile(), log=lambda _s: None)
+    _ok_none = r_none.open_map()
+    check("OCR 读不到字（无法判断）→ 不拦，照常继续",
+          _ok_none is True, repr(_ok_none))
 finally:
     df.DungeonRunner.ocr_map_text = _orig_map_text
-check("地图没开着 → 照常按 1 次 M", _ok_mc is True and g_mc.m_taps == 1,
-      f"m_taps={g_mc.m_taps}")
+    df.DungeonRunner._ensure_foreground_strict = _orig_ensure_fg
 
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()
