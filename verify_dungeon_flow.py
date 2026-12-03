@@ -432,6 +432,92 @@ check("OCR 游戏世界（没有地图字样）→ 不算地图",
       _map_runner.text_looks_like_map(
           "获得了【优秀的冰牙蓝之牙】 击杀小怪") is False)
 
+# ---- 5e) 疲劳一直读不到 → 不能死等，要切去打BOSS --------------------
+p_ff = build_profile()
+p_ff["loop"] = dict(p_ff["loop"], fatigue_every=10.0,
+                    fatigue_fail_limit=3, link_fatigue=True,
+                    default_action="farm")
+p_ff["fatigue"] = {"enabled": True, "pt": [0.1, 0.9],
+                   "roi": [0.4, 0.05, 0.2, 0.05]}
+g_ff = FakeGame()
+logs_ff = []
+r_ff = df.DungeonRunner(g_ff, p_ff, log=logs_ff.append)
+_calls_ff = {"n": 0}
+
+
+def _fail_fatigue(keep_attacking=False):
+    _calls_ff["n"] += 1
+    return None, None, "未识别到疲劳文本"
+
+
+r_ff.fatigue_check = _fail_fatigue
+r_ff.combat(40.0, desc="打怪点挂机", action="farm")
+check("疲劳连续 3 次读不到 → 切去打BOSS（不会一直死等挂机）",
+      r_ff._switch_to == "boss", repr(r_ff._switch_to))
+check("日志写清「连续 3 次读不到 → 先切去打BOSS」",
+      any("连续" in l and "打BOSS" in l for l in logs_ff),
+      str([l for l in logs_ff if "连续" in l][:2]))
+check("读不到时不会把挂机时长耗尽才退出（提前结束）",
+      g_ff.t < 40.0, f"{g_ff.t:.1f}s")
+
+# 只失败 2 次（没到阈值）→ 继续挂机
+p_ff2 = dict(p_ff)
+g_ff2 = FakeGame()
+r_ff2 = df.DungeonRunner(g_ff2, p_ff2, log=lambda _s: None)
+_seq = {"n": 0}
+
+
+def _fail2(keep_attacking=False):
+    _seq["n"] += 1
+    if _seq["n"] <= 2:
+        return None, None, "未识别"
+    return 700, 1000, ""
+
+
+r_ff2.fatigue_check = _fail2
+r_ff2.combat(25.0, desc="打怪点挂机", action="farm")
+check("只连续失败 2 次 → 不切分支（还继续挂机）",
+      r_ff2._switch_to is None, repr(r_ff2._switch_to))
+
+# ---- 5f) 地图本来就开着 → 不要再按 M（按了会关掉地图）---------------
+class _MapOpenGame(FakeGame):
+    """把地图区域 OCR 设成「地图开着」的样子，并记录按了几次 M。"""
+
+    def __init__(self):
+        super().__init__()
+        self.m_taps = 0
+
+    def tap(self, name):
+        if str(name) == "m":
+            self.m_taps += 1
+        return super().tap(name)
+
+
+_orig_map_text = df.DungeonRunner.ocr_map_text
+df.DungeonRunner.ocr_map_text = lambda self, frame=None: (
+    "地图 说明 当前位置 传送门 危险区域")
+try:
+    g_mo = _MapOpenGame()
+    r_mo = df.DungeonRunner(g_mo, build_profile(), log=lambda _s: None)
+    _ok_mo = r_mo.open_map()
+finally:
+    df.DungeonRunner.ocr_map_text = _orig_map_text
+check("地图本来就开着 → 不再按 M（直接点地图点）",
+      _ok_mo is True and g_mo.m_taps == 0, f"m_taps={g_mo.m_taps}")
+check("本来开着时也标记成「地图已开」",
+      r_mo._map_assumed_open is True, repr(r_mo._map_assumed_open))
+
+# 地图没开（OCR 只看得到世界）→ 照常按 M
+df.DungeonRunner.ocr_map_text = lambda self, frame=None: "获得了【冰牙鲨胸骨】"
+try:
+    g_mc = _MapOpenGame()
+    r_mc = df.DungeonRunner(g_mc, build_profile(), log=lambda _s: None)
+    _ok_mc = r_mc.open_map()
+finally:
+    df.DungeonRunner.ocr_map_text = _orig_map_text
+check("地图没开着 → 照常按 1 次 M", _ok_mc is True and g_mc.m_taps == 1,
+      f"m_taps={g_mc.m_taps}")
+
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()
 p7["farm"]["boss_hp"] = {"roi": None, "min_fill": 0.15, "miss": 3}

@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.29.5"
+APP_VERSION = "3.29.6"
 APP_VERSION_DATE = "2026-12-03"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -728,10 +728,15 @@ def ocr_fatigue_from_bgra(
             return None, None, f"未识别到疲劳文本（OCR：{hint}）"
 
         def to_int(text: str) -> int:
-            return int(text.replace("一", "-"))
+            return int(text.replace("一", "-").replace("−", "-"))
 
         current = to_int(match.group(1))
         maximum = to_int(match.group(2))
+        # 最大值偶尔会被读成负数（OCR 把前面的破折号/减号粘到 1000 上），
+        # 原来直接当“不合理”丢掉 → 疲劳永远读不到 → 一直挂机不去打BOSS。
+        # 这里做个宽容修正：最大值取绝对值，仍不合理才算失败。
+        if maximum < 0:
+            maximum = abs(maximum)
         return current, maximum, f"当前疲劳值 {current}/{maximum}"
     except Exception as exc:
         return None, None, f"OCR 失败：{type(exc).__name__}: {exc}"

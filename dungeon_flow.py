@@ -187,6 +187,9 @@ DEFAULT_PROFILE: dict = {
         # 不够就原地挂机到 fatigue_exit_wait 秒（0 = 用 boss_seconds）再退。
         "fatigue_exit_gain": 60,
         "fatigue_exit_wait": 0.0,
+        # 连续几次读不到疲劳就当作「疲劳到底了」，先切去打BOSS
+        # （不然 OCR 一直失败会永远挂在打怪点，永远不去 BOSS）
+        "fatigue_fail_limit": 3,
         # 寻路失败兜底：进本后打了这么久，疲劳涨幅还不够 → 说明根本没到 BOSS
         # （在打小怪/原地空砍）。这时回地图重新点 BOSS 点重试，还不行就退本。
         "nav_lost_seconds": 250.0,
@@ -1380,6 +1383,7 @@ class DungeonRunner:
         # 进本时的疲劳值（退出前用来核对有没有真的打完）
         self._entry_fatigue = None
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
+        self._fatigue_fail = 0                # 连续多少次没读到疲劳
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
@@ -2199,6 +2203,21 @@ class DungeonRunner:
         except Exception:
             return True
 
+    def _map_looks_open(self) -> bool:
+        """地图是不是本来就开着（只看地图那一小块 OCR，不全屏）。
+
+        只在「开图前」调用一次，开销很小；认不出就返回 False（照常按 M）。
+        """
+        try:
+            txt = self.ocr_map_text().strip().replace(chr(10), " ")
+        except Exception:
+            return False
+        if not txt:
+            return False
+        # 地图开着时这些字一定在；世界画面里不会有「当前位置/传送门/危险区域」
+        return any(k in txt for k in ("当前位置", "当前所在", "自动寻路",
+                                      "传送门", "危险区域"))
+
     def open_map(self) -> bool:
         """开地图（3.25.17 的做法：抢前台 → 按 M → 等一下 → 返回）。
 
@@ -2215,6 +2234,15 @@ class DungeonRunner:
         st = self.trace.start("开图", 开图键=key,
                              已开过=bool(self._map_assumed_open))             if self.trace is not None else None
         with _INPUT_LOCK:
+            # 先看地图是不是**本来就开着**（上一轮没关、或者玩家手动开着）。
+            # 开着还按 M = 把地图关掉，接着点地图点就点在世界里 → 角色不走。
+            if not self._map_assumed_open and self._map_looks_open():
+                self.log(f"地图本来就是开着的（没按「{key}」）→ 直接点地图点")
+                self._map_assumed_open = True
+                self._last_map_frame = self.grab()
+                if st is not None:
+                    st.ok(已开过=True, 按M=False, 原因="本来开着")
+                return True
             if self._map_assumed_open:
                 self.log("上次按「" + key + "」后还没点成功 → 地图应该还开着，"
                          "这次不再按（再按一次会关掉，接着点就会走偏）")
@@ -2977,12 +3005,32 @@ class DungeonRunner:
             return "farm"
         return default
 
+    def fatigue_fail_streak(self) -> int:
+        """连续多少次没读到疲劳（调用 fatigue_check 成功后由 _note_fatigue 统计）。"""
+        return int(getattr(self, "_fatigue_fail", 0) or 0)
+
+    def _note_fatigue(self, got) -> None:
+        """记录一次疲劳读取结果：读到就清零，读不到就 +1。"""
+        if got is not None:
+            self._fatigue_fail = 0
+        else:
+            self._fatigue_fail = int(getattr(self, "_fatigue_fail", 0) or 0) + 1
+
+    def _fatigue_fail_limit(self) -> int:
+        """连续多少次读不到疲劳就切去打BOSS（默认 3）。"""
+        try:
+            return max(1, int((self.p.get("loop") or {})
+                              .get("fatigue_fail_limit", 3) or 3))
+        except (TypeError, ValueError):
+            return 3
+
     def fatigue_value(self):
         """读一次疲劳值，返回当前值（读不到返回 None）。"""
         cfg = self.p.get("fatigue") or {}
         if not cfg.get("enabled", True):
             return None
         current, maximum, msg = self.fatigue_check()
+        self._note_fatigue(current)
         if current is None:
             self.log(f"疲劳读不到（{msg}）")
             return None
@@ -3837,8 +3885,20 @@ class DungeonRunner:
                 next_fatigue = elapsed + fatigue_every
                 self.clear_settings_overlay(f"{desc}·查疲劳前")
                 current, maximum, msg = self.fatigue_check(keep_attacking=True)
+                self._note_fatigue(current)
                 if current is None:
-                    self.log(f"疲劳读不到（{msg}），继续{desc}")
+                    # 连续读不到 → 不能一直挂下去（会“死等”永远不去打BOSS）。
+                    # 按疲劳读不到处理成“到底了”，切去打 BOSS 试一次。
+                    fail = self.fatigue_fail_streak()
+                    limit = self._fatigue_fail_limit()
+                    self.log(f"疲劳读不到（{msg}），继续{desc}"
+                             f"（连续第 {fail} 次，超过 {limit} 次就先去打BOSS）")
+                    if fail >= limit and action == "farm":
+                        self.log(f"⚠ 连续 {fail} 次读不到疲劳 → 判定「疲劳到底了」，"
+                                 "先切去打BOSS（不然会一直挂在这里）")
+                        self._switch_to = "boss"
+                        self._fatigue_fail = 0
+                        break
                 else:
                     low, high = self.fatigue_limits()
                     want = self.next_action_for(current, action)
