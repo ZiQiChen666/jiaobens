@@ -493,7 +493,7 @@ class CrossTab(QWidget):
 
         self.lbl_boss_hp = QLabel("未设置（不框就按时间停）")
         self.lbl_boss_hp.setObjectName("muted")
-        g.addWidget(QLabel("BOSS 血量"), 2, 0)
+        g.addWidget(QLabel("BOSS 血量（已不用：判死只认疲劳）"), 2, 0)
         g.addWidget(self.lbl_boss_hp, 2, 1, 1, 2)
         btn_hp = QPushButton("框选")
         btn_hp.setFixedWidth(80)
@@ -513,8 +513,9 @@ class CrossTab(QWidget):
         self.chk_fatigue_delta = QCheckBox("BOSS 死亡备选：打怪时查疲劳差值")
         self.chk_fatigue_delta.setChecked(True)
         self.chk_fatigue_delta.setToolTip(
-            "只在到达 BOSS 点开打后生效：每 N 秒点一次疲劳图标；"
-            "相邻两次疲劳值差值 > 设定值 → 认为 BOSS 已经打完。")
+            "BOSS 死亡只看这个：到 BOSS 点开打后，每 N 秒点一次疲劳图标；"
+            "相邻两次疲劳值差值 > 设定值 → 认为 BOSS 已经打完。"
+            "BOSS 身形只用于判断是否到点/开始挂机/重新寻路。")
         self.chk_fatigue_delta.toggled.connect(self._save_from_ui)
         row_delta.addWidget(self.chk_fatigue_delta)
         row_delta.addWidget(QLabel("每"))
@@ -1076,7 +1077,7 @@ class CrossTab(QWidget):
         try:
             app.append_capped_text(
                 app.FLOW_LOG_PATH,
-                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] [跨图] {text}"
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {text}"
                 + chr(10),
                 app.MAX_DEBUG_LOG_BYTES)
         except Exception:

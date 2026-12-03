@@ -266,16 +266,21 @@ game5 = FakeGame()
 r5 = df.DungeonRunner(game5, build_profile(), log=lambda _s: None)
 check("识别到 BOSS 身形 → 可以打", r5.goto_boss_point() is True)
 
-# ---- 5) 血条消失 = 打完；每次平A都拾取 -------------------------------
+# ---- 5) 血条消失不再判死（只认疲劳差值）；每次平A都拾取 --------------
+p6 = build_profile()
+p6["loop"] = dict(p6["loop"], boss_seconds=3.0,
+                  fatigue_delta_enabled=False)
 game6 = FakeGame(hp_dead_after_a=8)
-game6.state["body"] = True      # 真实现场：打的时候图标/血条在，打完才消失
+game6.state["body"] = True      # 血条/图标消失也不应该提前退出
 logs6 = []
-r6 = df.DungeonRunner(game6, build_profile(), log=logs6.append)
+r6 = df.DungeonRunner(game6, p6, log=logs6.append)
 r6.hp_now = lambda: 5000
 ok6 = r6.fight_until_finish()
-check("血条消失 → 判定打完", ok6 is True and
-      any("判定打完" in l for l in logs6), str(logs6[-4:]))
-check("打完时间短（血条没了就停）", game6.t < 15.0, f"t={game6.t:.1f}")
+check("血条消失不再判死：打满上限才停", ok6 is True and game6.t >= 3.0,
+      f"t={game6.t:.1f} logs={logs6[-2:]}")
+check("不再用血量图标判死（日志是打怪到上限）",
+      any("打怪到上限" in l for l in logs6)
+      and not any("判定打完" in l for l in logs6), str(logs6[-3:]))
 check("每次平A都拾取", game6.pickup_count >= game6.a_count - 1,
       f"a={game6.a_count} pickup={game6.pickup_count}")
 
@@ -656,20 +661,22 @@ dead_icon = r_icon.boss_hp_visible()
 check("图标没了 → 判死", dead_icon is False,
       f"相似度={getattr(r_icon, '_last_hp_ratio', None)}")
 
-# 打一局：图标消失后要提前结束，而不是硬打满上限
+# 打一局：图标消失也不再判死，必须打满上限（判死只看疲劳差值）
 g_fs = FakeGame(hp_dead_after_a=6)
 g_fs.state["body"] = True
 p_fs = build_profile()
-p_fs["loop"] = dict(p_fs["loop"], boss_seconds=60.0)
+p_fs["loop"] = dict(p_fs["loop"], boss_seconds=3.0,
+                    fatigue_delta_enabled=False)
 logs_fs = []
 r_fs = df.DungeonRunner(g_fs, p_fs, log=logs_fs.append)
 r_fs.hp_now = lambda: 5000
 _t0 = g_fs.t
 r_fs.fight_until_finish()
-check("图标消失 → 提前结束（没等到 60s 上限）",
-      g_fs.t - _t0 < 30.0, f"{g_fs.t - _t0:.1f}s")
-check("日志里写了「判定打完」",
-      any("判定打完" in l for l in logs_fs), str(logs_fs[-3:]))
+check("图标消失不再判死：打满上限才停",
+      g_fs.t - _t0 >= 3.0, f"{g_fs.t - _t0:.1f}s")
+check("日志写的是打怪到上限，不是判定打完",
+      any("打怪到上限" in l for l in logs_fs)
+      and not any("判定打完" in l for l in logs_fs), str(logs_fs[-3:]))
 
 # ---- 7i5) 真实数据的坑：打斗中形状在变，不能因此判死 -----------------
 class IconGame(FakeGame):
@@ -722,7 +729,8 @@ check("判死日志写清同色/相似两个数",
 p_ocr = build_profile()
 p_ocr["farm"]["boss_hp"] = {"roi": ROI_BOSS_HP, "mode": "ocr", "kill_hp": 0,
                             "miss": 2, "ocr_every": 0.5, "grace": 0.0}
-p_ocr["loop"] = dict(p_ocr["loop"], boss_seconds=60.0)
+p_ocr["loop"] = dict(p_ocr["loop"], boss_seconds=3.0,
+                     fatigue_delta_enabled=False)
 _texts = {"i": 0,
           "seq": (["冰牙鲨 18000/18000 10"] * 4
                   + ["冰牙鲨 16000/18000"] * 2
@@ -748,18 +756,20 @@ try:
     r_ocr.hp_now = lambda: 5000
     _t_ocr = g_ocr.t
     r_ocr.fight_until_finish()
-    check("OCR 判死：读到血量时判活着",
-          any("OCR 已生效：血量 18000" in l for l in logs_ocr),
+    check("BOSS 战不再启动 BOSS 血量 OCR（判死只认疲劳）",
+          not any("OCR 已生效" in l for l in logs_ocr),
           str(logs_ocr[:4]))
-    check("OCR 判死：读不到血量连续 N 次 → 打完",
-          g_ocr.t - _t_ocr < 30.0, f"{g_ocr.t - _t_ocr:.1f}s")
-    check("OCR 判死：日志写了「判定打完」",
-          any("判定打完" in l for l in logs_ocr), str(logs_ocr[-3:]))
+    check("BOSS 战不再因血量 OCR 提前结束：打满上限",
+          g_ocr.t - _t_ocr >= 3.0, f"{g_ocr.t - _t_ocr:.1f}s")
+    check("BOSS 战日志写打怪到上限，不是判定打完",
+          any("打怪到上限" in l for l in logs_ocr)
+          and not any("判定打完" in l for l in logs_ocr), str(logs_ocr[-3:]))
     _texts["i"] = 0
     _texts["seq"] = ["冰牙鲨 0/18000 10"]
     r_ocr._hp_seen = False
     r_ocr._hp_ocr_at = -1.0
-    check("OCR 读到 0 血 → 立刻判死", r_ocr.boss_hp_visible() is False)
+    check("（单独方法）OCR 读到 0 血 → boss_hp_visible=False",
+          r_ocr.boss_hp_visible() is False)
 finally:
     df.app.ocr_text_from_bgra = _real_ocr
 
@@ -809,29 +819,33 @@ check("日志写清了为什么要兜底退本",
       any("兜底退出副本" in l for l in logs_navfail),
       str([l for l in logs_navfail if "兜底" in l][-2:]))
 
-# ---- 7l) 打BOSS途中疲劳 >+阈值 → 这轮收尾（而不是硬打满上限）---------
+# ---- 7l) BOSS 战里不再因为“疲劳 > 上限”提前退出 ----------
+# 以前疲劳 318 > 上限 299 会在开打 2 秒就“收尾”，BOSS 根本没打；
+# 现在必须打到血条消失 / 疲劳差值判死 / BOSS 上限时间。
 p_mid = build_profile()
-p_mid["loop"] = dict(p_mid["loop"], boss_seconds=300.0, fatigue_every=1.0,
-                     link_fatigue=True)
+p_mid["loop"] = dict(p_mid["loop"], boss_seconds=5.0, fatigue_every=1.0,
+                     link_fatigue=True, fatigue_delta_enabled=False)
 p_mid["fatigue"] = {"enabled": True, "threshold": 600,
                     "pt": [0.1, 0.9], "roi": [0.4, 0.05, 0.2, 0.05]}
 g_mid = FakeGame(hp_dead_after_a=10 ** 9)
-g_mid.state["body"] = True      # 血条一直在，只能靠疲劳结束
+g_mid.state["body"] = True      # 血条一直在，只能靠时间上限结束
 logs_mid = []
 r_mid = df.DungeonRunner(g_mid, p_mid, log=logs_mid.append)
 r_mid.hp_now = lambda: 5000
 r_mid.fatigue_check = lambda **_kw: (700, 1000, "")
 t0 = g_mid.t
 r_mid.fight_until_finish()
-check("打BOSS途中疲劳 >+阈值 → 提前收尾（不到上限 300s）",
-      g_mid.t - t0 < 60.0, f"{g_mid.t - t0:.1f}s")
-check("日志写了「收尾」",
-      any("收尾" in l for l in logs_mid), str(logs_mid[-3:]))
+check("BOSS 战里疲劳 > 上限不再提前退出（打满上限才结束）",
+      g_mid.t - t0 >= 5.0, f"{g_mid.t - t0:.1f}s")
+check("日志写“打怪到上限”，不再出现“疲劳到上限/收尾”",
+      any("打怪到上限" in l for l in logs_mid)
+      and not any("收尾" in l for l in logs_mid),
+      str(logs_mid[-3:]))
 
-# 关掉联动时不在 BOSS 战里查疲劳（查了也没地方可切）
+# 关掉差值判死后，BOSS 战里完全不查疲劳（不会再出现开打 2 秒就退）
 p_mid2 = build_profile()
 p_mid2["loop"] = dict(p_mid2["loop"], boss_seconds=2.0, fatigue_every=0.5,
-                      link_fatigue=False)
+                      link_fatigue=True, fatigue_delta_enabled=False)
 p_mid2["fatigue"] = {"enabled": True, "threshold": 600,
                      "pt": [0.1, 0.9], "roi": [0.4, 0.05, 0.2, 0.05]}
 g_mid2 = FakeGame(hp_dead_after_a=10 ** 9)
@@ -849,7 +863,8 @@ def _fat_count(**_kw):
 
 r_mid2.fatigue_check = _fat_count
 r_mid2.fight_until_finish()
-check("关掉联动 → BOSS 战里不查疲劳", calls["n"] == 0, f"查了 {calls['n']} 次")
+check("关掉差值判死 → BOSS 战里不查疲劳（不会刚开打就退出）",
+      calls["n"] == 0, f"查了 {calls['n']} 次")
 
 # ---- 8) 配置检查 ----------------------------------------------------
 check("配置里有 BOSS 身形 / BOSS 血条",
@@ -1037,6 +1052,39 @@ check("疲劳：每次点完都松开（2 次）", g_fat2.holds == 2, str(g_fat2
 check("疲劳：最终返回读不到", got_fat2[0] is None, str(got_fat2))
 check("疲劳：每次按住 hold_seconds（≥6s）", g_fat2.t >= 6.0, f"{g_fat2.t:.1f}s")
 
+# ---- 退出副本前核对疲劳：没涨够 >60 → 原地挂机到超时，不能乱退 ----
+p_exit = build_profile()
+p_exit["loop"] = dict(p_exit["loop"], boss_seconds=5.0,
+                      fatigue_exit_gain=60, fatigue_exit_wait=0.0)
+p_exit["fatigue"] = {"enabled": True, "pt": [0.1, 0.9],
+                     "roi": [0.4, 0.05, 0.2, 0.05]}
+g_exit = FakeGame()
+logs_exit = []
+r_exit = df.DungeonRunner(g_exit, p_exit, log=logs_exit.append)
+_waits = []
+r_exit.combat = lambda seconds, **_kw: _waits.append(float(seconds))
+r_exit._entry_fatigue = -500
+r_exit.fatigue_value = lambda: -430      # 涨 70 > 60
+r_exit._wait_for_fatigue_before_exit()
+check("退出前疲劳涨 70 > 60 → 直接允许退出（不原地挂机）",
+      not _waits and any("涨了 70" in l for l in logs_exit), str(logs_exit[-2:]))
+
+r_exit._entry_fatigue = -500
+r_exit.fatigue_value = lambda: -470      # 涨 30，不够
+r_exit._wait_for_fatigue_before_exit()
+check("退出前只涨 30 → 先不退出，原地挂机到超时",
+      len(_waits) == 1 and any("只涨了 30" in l for l in logs_exit),
+      f"waits={_waits} logs={logs_exit[-3:]}")
+check("原地挂机时长用 boss_seconds（最少 10s）",
+      _waits and _waits[-1] == 10.0, str(_waits))
+
+r_exit._entry_fatigue = -500
+r_exit.fatigue_value = lambda: None      # 读不到
+r_exit._wait_for_fatigue_before_exit()
+check("退出前读不到疲劳 → 也不退，原地挂机到超时",
+      len(_waits) == 2 and any("读不到当前疲劳" in l for l in logs_exit),
+      str(logs_exit[-3:]))
+
 # ---- hp_now：现拍 + OCR 串行 ----------------------------------------
 g_fresh = FakeGame()
 r_fresh = df.DungeonRunner(g_fresh, build_profile(), log=lambda _s: None)
@@ -1190,10 +1238,12 @@ check("BOSS 备选：疲劳 -400 → -500，差值 100 > 50 → 判定打完",
       ok_delta is True
       and any("差值 100 > 50" in l for l in logs_delta),
       str(logs_delta[-4:]))
-check("BOSS 备选：15s 第一次只记基线，30s 第二次才判死（只查 2 次）",
-      _delta_calls["n"] == 2, str(_delta_calls["n"]))
-check("BOSS 备选：约 30 秒就结束，不用打满 120 秒",
-      29.0 <= g_delta.t <= 36.0, f"{g_delta.t:.1f}s")
+check("疲劳判死：开打先记基线，15s 第二次就判死（只查 2 次）",
+      _delta_calls["n"] == 2
+      and any("开打基线 -400" in l for l in logs_delta),
+      f"calls={_delta_calls['n']} logs={logs_delta[:4]}")
+check("疲劳判死：约 15 秒就结束，不用打满 120 秒",
+      14.0 <= g_delta.t <= 21.0, f"{g_delta.t:.1f}s")
 
 # ---- 多开喝药：血量一直读不到 → 兜底按固定间隔喝 ----
 p_fb = build_profile()

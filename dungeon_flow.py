@@ -183,6 +183,10 @@ DEFAULT_PROFILE: dict = {
         "fatigue_delta_enabled": True,
         "fatigue_delta_every": 15.0,
         "fatigue_delta_kill": 50,
+        # 退出副本前核对：当前疲劳 - 进本时疲劳 > fatigue_exit_gain 才允许退出。
+        # 不够就原地挂机到 fatigue_exit_wait 秒（0 = 用 boss_seconds）再退。
+        "fatigue_exit_gain": 60,
+        "fatigue_exit_wait": 0.0,
     },
     "warehouse": {
         "enabled": True,
@@ -1203,7 +1207,10 @@ class WinGame:
                     self.log(f"[真实点击] 光标 → 屏幕({int(x)},{int(y)})，前台 "
                              + ("本窗口" if now_fg == self.hwnd
                                 else f"0x{now_fg:X}")
-                             + f" / 压着 {'本窗口' if not cover_now else f'0x{cover_now:X}'}")
+                             + " / 压着 "
+                             + ("本窗口" if (not cover_now
+                                            or cover_now == int(self.hwnd))
+                                else f"0x{cover_now:X}"))
                     win32api.SetCursorPos((int(x), int(y)))
                     self.sleep(0.05)
                     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -1353,6 +1360,12 @@ class DungeonRunner:
         self._settings_cleared_at = 0.0
         self._last_settings_probe = -999.0
         self._last_settings_text_probe = -999.0
+        # 进本时的疲劳值（退出前用来核对有没有真的打完）
+        self._entry_fatigue = None
+        self._last_fatigue_value = None
+        # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
+        self._last_fight_started = None
+        self._last_fight_limit = 0.0
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -1413,8 +1426,7 @@ class DungeonRunner:
             return
         try:
             self.trace = flow_log.StepLog(
-                self.kind_name(), hwnd,
-                log=lambda t: self._log(f"{self.log_tag} {t}"),
+                self.kind_name(), hwnd, log=self._log,
                 title=str(title or self.log_tag),
             )
         except Exception:
@@ -2719,6 +2731,9 @@ class DungeonRunner:
             self.log("没有标定「进入游戏」按钮，无法确认进本")
             return False
 
+        # 记录进本时的疲劳值：退出副本前要拿它核对“有没有真的打完”。
+        self._remember_entry_fatigue("进本前")
+
         for attempt in range(1, attempts + 1):
             if self._stopping():
                 return False
@@ -3309,7 +3324,14 @@ class DungeonRunner:
         return False
 
     def fight_until_finish(self) -> bool:
-        """③ 挂机打怪：每次平A都拾取；BOSS 血量图标消失（连续 N 次看不到）= 打完。"""
+        """③ 在 BOSS 点挂机打怪。
+
+        判死**只认疲劳值**：到 BOSS 点后先读一次疲劳作为基线，之后每 N 秒
+        （默认 15s）读一次，相邻两次差值 > 50（可调）→ 判定 BOSS 已打完。
+        「BOSS 身形」只用来判断有没有到 BOSS 点 / 要不要开始打 / 要不要重新寻路，
+        不再用血量、血条图标、身形消失来判断死亡（识别不准，容易提前退出）。
+        兜底：打到 boss_seconds 上限就停。
+        """
         farm = self._farm()
         loop = self.p.get("loop") or {}
         seconds = min(1000.0,
@@ -3326,20 +3348,8 @@ class DungeonRunner:
         timer_on = bool(farm.get("potion_timer_enabled", False))
         timer_every = float(farm.get("potion_timer_every", 60.0) or 0.0)
         self._hp_ocr_logged = False
-        hp_spec = self._anchor_of("boss_hp")
-        need_miss = max(1, int((hp_spec or {}).get("miss", 3) or 3))
-        poll = max(0.2, float((self.p.get("detect") or {}).get("poll", 0.5)))
-        loop_fat = float(loop.get("fatigue_every", 90.0) or 0.0)
-        # 只有开了「打怪点 ↔ 打BOSS 联动」才在 BOSS 战里查疲劳，
-        # 否则查了也没地方可切，只会白白按一次疲劳图标。
-        watch_fatigue = (
-            bool(loop.get("link_fatigue", True))
-            and loop_fat > 0
-            and bool((self.p.get("fatigue") or {}).get("enabled", True))
-        )
-        # BOSS 死亡备选：只在「已经在 BOSS 点开打」的这个函数里生效；
-        # 打怪点挂机的 combat() 不会跑这里。每 delta_every 秒读一次疲劳，
-        # 相邻两次差值 > delta_kill 就认为 BOSS 打完了。
+
+        # 疲劳差值判死（唯一的判死方式）
         delta_on = bool(loop.get("fatigue_delta_enabled", True))
         try:
             delta_every = max(5.0, float(
@@ -3353,9 +3363,12 @@ class DungeonRunner:
             delta_kill = 50
         if delta_on and (not (self.p.get("fatigue") or {}).get(
                 "enabled", True) or not self.fatigue_roi()):
-            self.log("BOSS 死亡备选（疲劳差值）：没开疲劳检测 / 没框疲劳区域 "
-                     "→ 这条备选不起作用")
+            self.log("BOSS 死亡判定需要疲劳值：没开疲劳检测 / 没框疲劳区域 "
+                     "→ 这条判死不起作用，只能按时间停")
             delta_on = False
+        if not delta_on:
+            self.log("⚠ 疲劳差值判死没开 → BOSS 只能按时间停，"
+                     "建议在 BOSS 区域勾上「BOSS 死亡备选：打怪时查疲劳差值」")
 
         if self._map_assumed_open:
             self.log("地图还开着（上一次点击没生效）→ 不开打，先退出去重新寻路")
@@ -3364,33 +3377,19 @@ class DungeonRunner:
                     "地图还开着，不开打")
             return False
         st = (self.trace.start("打BOSS", 上限=round(seconds, 0),
-                               判死=("血量图标" if (self._anchor_of("boss_hp") or {})
-                                     .get("roi") else "只按时间"))
+                               判死=("疲劳差值" if delta_on else "只按时间"))
               if self.trace is not None else None)
         self.release_focus()
-        self.log(f"开始打怪（上限 {seconds:.0f}s；"
-                 + ("BOSS 血量图标没了就算打完）" if (hp_spec or {}).get("roi")
-                    else "没框 BOSS 血量图标，只能按时间停）"))
-        if delta_on:
-            self.log(f"BOSS 死亡备选：每 {delta_every:.0f}s 查一次疲劳，"
-                     f"相邻两次差值 > {delta_kill} 也算打完"
-                     "（只在 BOSS 点生效）")
-        self._hp_seen = False
-        self._hp_ocr_at = -1.0
-        self._hp_ocr_visible = True
-        self._hp_ocr_skips = 0
-        hp_mode = str((hp_spec or {}).get("mode", "ocr") or "ocr").lower()
-        self._hp_mode = hp_mode
+        self.log(f"开始打怪（上限 {seconds:.0f}s；判死=疲劳差值"
+                 + (f"：每 {delta_every:.0f}s 读一次，相邻两次差值 > "
+                    f"{delta_kill} 算打完" if delta_on else "：只按时间停")
+                 + "）")
         self.restore_user_foreground()
         self.log("打BOSS：A/技能/拾取全部后台 PostMessage 发送"
                  "（窗口不用在前台）")
-        # 血量 OCR 全部丢到后台线程：攻击循环只读缓存，不会被截图/OCR 卡住
         _jobs = []
         if hp_threshold > 0 and farm.get("hp_roi"):
             _jobs.append(("hp", hp_every))
-        if (hp_spec or {}).get("roi") and hp_mode == "ocr":
-            _jobs.append(("boss_hp", float((hp_spec or {}).get("ocr_every", 2.0)
-                                          or 2.0)))
         self.start_ocr_worker(_jobs)
         if hp_threshold > 0 and farm.get("hp_roi"):
             self.log(f"自动喝药：血量 < {hp_threshold} → 每 {potion_every:.0f}s 按"
@@ -3401,35 +3400,39 @@ class DungeonRunner:
         if timer_on and timer_every > 0:
             self.log(f"定时喝药：开打先按一次「{'、'.join(potion_keys)}」，之后每 "
                      f"{timer_every:.0f}s 一次")
-        if (hp_spec or {}).get("roi"):
-            if hp_mode == "icon":
-                self.capture_boss_icon()
-            elif hp_mode == "ocr":
-                self.log(f"判死方式：OCR 读 BOSS 血量"
-                         f"（每 {float((hp_spec or {}).get('ocr_every', 2.0) or 2.0):.1f}s 读一次，"
-                         f"连续 {need_miss} 次读不到 = 打完）")
-            else:
-                self.log(f"判死方式：亮像素占比（v3.24.0 tag 同款）"
-                         f" / 阈值 {float((hp_spec or {}).get('min_fill', 0.15) or 0.15) * 100:.0f}%"
-                         f" / miss {need_miss}")
+
         start = self.game.now()
+        self._last_fight_started = start
+        self._last_fight_limit = seconds
         next_s1 = next_s2 = 0.0
-        next_potion = next_hp = next_fatigue = next_check = 0.0
-        next_delta_fatigue = delta_every
-        prev_delta_fatigue = None
-        death_reason = "按时间停"
-        next_beat = 0.0
+        next_potion = next_hp = 0.0
         next_pickup = pickup_every
         next_timer_potion = 0.0
         hp_low = False
         hp_low_logged = False
         hp_miss = 0
         hp_fallback_logged = False
-        misses = 0
+        death_reason = "按时间停"
+        prev_fatigue = None
+        next_fatigue = delta_every
+
+        # 开打前先读一次基线：否则 BOSS 15 秒内就死了，第一次 15s 读只能记基线，
+        # 会一直打到超时才停。
+        if delta_on:
+            base = self.fatigue_value()
+            if base is not None:
+                prev_fatigue = int(base)
+                self.log(f"[疲劳判死] 开打基线 {base}；之后每 {delta_every:.0f}s "
+                         f"对比一次，差值 > {delta_kill} 算打完")
+            else:
+                self.log("[疲劳判死] 开打基线没读到 → 第一次 15s 读只记基线")
+
         while not self._stopping():
             elapsed = self.game.now() - start
             if elapsed >= seconds:
-                self.log(f"打怪到上限 {seconds:.0f}s（血条一直没消失）")
+                self.log(f"打怪到上限 {seconds:.0f}s"
+                         + (f"（疲劳差值一直没超过 {delta_kill}）"
+                            if delta_on else "（没开疲劳差值判死）"))
                 break
             self.game.tap("a")
             if pickup_on_a:
@@ -3472,7 +3475,6 @@ class DungeonRunner:
                     self.game.tap(key)
                 next_potion = elapsed + potion_every
 
-            # 定时喝药（不管血量）：每 N 秒按一次
             if (timer_on and timer_every > 0 and potion_keys
                     and elapsed >= next_timer_potion):
                 for key in potion_keys:
@@ -3483,98 +3485,33 @@ class DungeonRunner:
                 self.game.tap(pickup_key)
                 next_pickup = elapsed + pickup_every
 
-            if (hp_spec or {}).get("roi") and elapsed >= next_check:
-                next_check = elapsed + poll
-                grace = float((hp_spec or {}).get("grace", 6.0) or 0.0)
-                if (getattr(self, "_hp_mode", "") == "ocr"
-                        and not self._hp_seen and elapsed < grace):
-                    # 刚开打血条可能还没显示出来，先给个宽限期，别急着判死
-                    visible = True
-                    self._last_hp_detail = f"等 BOSS 血量出现（宽限 {grace:.0f}s）"
-                else:
-                    visible = self.boss_hp_visible()
-                # 每 10 秒打一行「全部指标」，BOSS 死的时候到底哪个数变了，
-                # 看这一行就能判断，不用猜。
-                if elapsed >= next_beat:
-                    next_beat = elapsed + 10.0
-                    body_spec = self._anchor_of("boss_present")
-                    pres = ""
-                    if (body_spec or {}).get("roi"):
-                        bf = self.grab()
-                        if bf is not None:
-                            sim_b, _ink_b = self.anchor_metrics(body_spec, bf)
-                            pres = f" / BOSS身形相似 {sim_b:.2f}"
-                    self.log(f"血量监测（{elapsed:.0f}s）："
-                             f"{getattr(self, '_last_hp_detail', '')}{pres}")
-                if visible:
-                    misses = 0
-                elif getattr(self, "_hp_skipped", False):
-                    # 本轮是"别的窗口在 OCR"跳过的，既不算漏读也不清零
-                    pass
-                else:
-                    misses += 1
-                    ratio = getattr(self, "_last_hp_ratio", None)
-                    need = getattr(self, "_last_hp_need", None)
-                    detail = getattr(self, "_last_hp_detail", "")
-                    extra = ""
-                    if detail:
-                        extra = f"（{detail}）"
-                    elif ratio is not None and need is not None:
-                        metric = getattr(self, "_last_hp_metric", "亮度")
-                        extra = (f"（{metric} {ratio * 100:.0f}% < "
-                                 f"{need * 100:.0f}%）")
-                    self.log(f"BOSS 血量图标不见了（{misses}/{need_miss}）{extra}")
-                    if misses >= need_miss:
-                        self.log(f"BOSS 血量图标连续 {misses} 次不见 → 判定打完")
-                        death_reason = "BOSS 死了"
-                        try:
-                            self.game.snapshot("boss_dead")
-                        except Exception:
-                            pass
-                        break
-
-            due_link = watch_fatigue and elapsed >= next_fatigue
-            due_delta = delta_on and elapsed >= next_delta_fatigue
-            if due_link or due_delta:
-                if due_link:
-                    next_fatigue = elapsed + loop_fat
-                if due_delta:
-                    next_delta_fatigue = elapsed + delta_every
+            if delta_on and elapsed >= next_fatigue:
+                next_fatigue = elapsed + delta_every
                 current, maximum, _msg = self.fatigue_check(keep_attacking=True)
                 if current is not None:
-                    if due_delta:
-                        if prev_delta_fatigue is None:
-                            self.log(f"[BOSS备选] 记下第一次疲劳 {current}/{maximum}"
-                                     f"（之后每 {delta_every:.0f}s 对比一次，"
-                                     f"差值 > {delta_kill} 算打完）")
-                        else:
-                            diff = abs(int(current) - int(prev_delta_fatigue))
-                            self.log(f"[BOSS备选] 疲劳 {prev_delta_fatigue}/{maximum} → "
-                                     f"{current}/{maximum}，差值 {diff}")
-                            if diff > delta_kill:
-                                self.log(f"疲劳差值 {diff} > {delta_kill} → "
-                                         "判定 BOSS 已打完")
-                                death_reason = "疲劳差值"
-                                try:
-                                    self.game.snapshot("boss_dead_fatigue")
-                                except Exception:
-                                    pass
-                                break
-                        prev_delta_fatigue = int(current)
-                    if due_link:
-                        low, high = self.fatigue_limits()
-                        self.log(f"打怪中查疲劳 {current}/{maximum}"
-                                 f"（下限 {low} / 上限 {high}）")
-                        if current > high:
-                            # 涨到上限：这轮 BOSS 收尾（拾取 → 退本），下一轮回打怪点
-                            self.log(f"疲劳 {current} > 上限 {high} → 这轮 BOSS 收尾，"
-                                     "下一轮回打怪点打小怪")
-                            death_reason = "疲劳到上限"
+                    if prev_fatigue is None:
+                        prev_fatigue = int(current)
+                        self.log(f"[疲劳判死] 记下基线 {current}/{maximum}"
+                                 f"（下一次开始对比）")
+                    else:
+                        diff = abs(int(current) - int(prev_fatigue))
+                        self.log(f"[疲劳判死] 疲劳 {prev_fatigue}/{maximum} → "
+                                 f"{current}/{maximum}，差值 {diff}")
+                        if diff > delta_kill:
+                            self.log(f"疲劳差值 {diff} > {delta_kill} → "
+                                     "判定 BOSS 已打完")
+                            death_reason = "疲劳差值"
+                            try:
+                                self.game.snapshot("boss_dead_fatigue")
+                            except Exception:
+                                pass
                             break
-                elif due_delta:
-                    self.log("[BOSS备选] 这次疲劳没读到 → 跳过，不算差值")
+                        prev_fatigue = int(current)
+                else:
+                    self.log("[疲劳判死] 这次疲劳没读到 → 跳过，不算差值")
 
             self.game.sleep(interval)
+
         self.stop_ocr_worker()
         if st is not None:
             st.ok(用时=round(self.game.now() - start, 0),
@@ -3884,6 +3821,7 @@ class DungeonRunner:
                 except Exception:
                     pass
             if got:
+                self._last_fatigue_value = got[0]
                 if attempt > 1 or self.verbose:
                     self.log(f"疲劳：第 {attempt} 次点击读到了 {got[0]}/{got[1]}")
                 return got
@@ -3941,8 +3879,91 @@ class DungeonRunner:
         self.release_focus()
         return True
 
+    def _fatigue_exit_gain(self) -> int:
+        try:
+            return max(1, int((self.p.get("loop") or {})
+                              .get("fatigue_exit_gain", 60) or 60))
+        except (TypeError, ValueError):
+            return 60
+
+    def _remember_entry_fatigue(self, where: str = "") -> None:
+        """记录“点进入按钮之前”的疲劳值，退出副本前拿它核对。"""
+        self._entry_fatigue = None
+        cfg = self.p.get("fatigue") or {}
+        if not cfg.get("enabled", True):
+            self.log("[疲劳] 疲劳检测没开 → 退出前不核对疲劳")
+            return
+        if not hasattr(self.game, "client_size"):   # 自检假窗口
+            return
+        value = self.fatigue_value()
+        if value is None:
+            value = getattr(self, "_last_fatigue_value", None)
+            if value is not None:
+                self.log(f"[疲劳] {where}读不到 → 用最近一次 {value} 当进本基线")
+        self._entry_fatigue = value
+        if value is None:
+            self.log("[疲劳] 没记录到进本时的疲劳值 → 退出前无法核对")
+        else:
+            self.log(f"[疲劳] 进本基线 {value}"
+                     f"（退出前要涨 > {self._fatigue_exit_gain()} 才允许退出）")
+
+    def _wait_for_fatigue_before_exit(self) -> None:
+        """退出副本前的保险：疲劳没涨够就不退，原地挂机到超时再退。"""
+        if self._stopping():
+            return
+        entry = getattr(self, "_entry_fatigue", None)
+        if entry is None:
+            self.log("[疲劳] 没有进本基线 → 按原流程退出")
+            return
+        need = self._fatigue_exit_gain()
+        current = self.fatigue_value()
+        if current is not None:
+            gain = int(current) - int(entry)
+            if gain > need:
+                self.log(f"[疲劳] 进本 {entry} → 现在 {current}，涨了 {gain}"
+                         f" > {need} → 可以退出")
+                return
+            self.log(f"[疲劳] 进本 {entry} → 现在 {current}，只涨了 {gain}"
+                     f"（要求 > {need}）→ 先不退出，原地挂机到超时")
+        else:
+            self.log("[疲劳] 读不到当前疲劳 → 不能确认打完，"
+                     "先不退出，原地挂机到超时")
+
+        loop = self.p.get("loop") or {}
+        try:
+            wait_s = float(loop.get("fatigue_exit_wait", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        if wait_s <= 0:
+            # 默认：按这一轮 BOSS 战还剩多少时间原地挂机（最少 10 秒）
+            started = getattr(self, "_last_fight_started", None)
+            limit = float(getattr(self, "_last_fight_limit", 0.0) or 0.0)
+            if started is not None and limit > 0:
+                wait_s = limit - (self.game.now() - started)
+            else:
+                try:
+                    wait_s = float(loop.get("boss_seconds", 120.0) or 120.0)
+                except (TypeError, ValueError):
+                    wait_s = 120.0
+        wait_s = max(10.0, min(1000.0, wait_s))
+        self.log(f"[疲劳] 原地挂机 {wait_s:.0f}s（不移动 / 不退本），"
+                 "到时间再退出")
+        self.combat(wait_s, desc="疲劳不够·原地挂机", action=None)
+        if self._stopping():
+            return
+        final = self.fatigue_value()
+        if final is not None:
+            gain = int(final) - int(entry)
+            self.log(f"[疲劳] 挂机到超时：进本 {entry} → 现在 {final}，涨了 {gain}"
+                     + ("（够了）" if gain > need else "（还不够，但按超时退出）"))
+
     def exit_dungeon(self) -> bool:
-        """③ 退出：点「退出副本」→ 识别独立的「退出确认弹窗」→ 点「确认」。"""
+        """③ 退出：点「退出副本」→ 识别独立的「退出确认弹窗」→ 点「确认」。
+
+        退出前先核对疲劳：当前疲劳 - 进本疲劳 > 60 才允许退；不够就原地挂机
+        到超时再退，避免 BOSS 没打完就乱退出。
+        """
+        self._wait_for_fatigue_before_exit()
         exit_cfg = self.p.get("exit") or {}
         exit_pt = exit_cfg.get("exit_pt")
         confirm_pt = exit_cfg.get("confirm_pt")
@@ -3974,6 +3995,7 @@ class DungeonRunner:
                 self.release_focus()
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
+                self._entry_fatigue = None
                 return True
             if self.wait_anchor(spec, timeout, poll, "退出确认弹窗"):
                 self.log("点「确认」→ 等退出加载")
@@ -3981,6 +4003,7 @@ class DungeonRunner:
                 self.release_focus()
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
+                self._entry_fatigue = None
                 return True
             self.log(f"没识别到退出确认弹窗（等了 {timeout:.0f}s），再点一次「退出副本」")
         self.log(f"退出失败：{attempts} 次都没识别到退出确认弹窗")
@@ -4077,6 +4100,7 @@ class DungeonRunner:
         """
         if self.nav_macro_enabled():
             self.log("用引路宏导航（鼠标宏）：进本/跑向 BOSS 不再点地图")
+            self._remember_entry_fatigue("引路宏进本前")
             if not self.play_nav_macro():
                 self.log("引路宏中途失败：角色可能停在副本里，"
                          "下一轮开始前请先确认回到打怪点")

@@ -691,7 +691,7 @@ class DungeonTab(QWidget):
         btn_bosshp.clicked.connect(lambda: self._pick_extra_roi("farm.boss_hp"))
         self.lbl_finish = QLabel("未设置")
         self.lbl_finish.setObjectName("muted")
-        g.addWidget(QLabel("③ BOSS 血量图标（图标没了 = 打完）"), row0 + 7, 0)
+        g.addWidget(QLabel("③ BOSS 血量图标（已不用：判死只认疲劳差值）"), row0 + 7, 0)
         g.addWidget(self.lbl_finish, row0 + 7, 1)
         g.addWidget(btn_bosshp, row0 + 7, 2)
 
@@ -804,9 +804,10 @@ class DungeonTab(QWidget):
         self.chk_fatigue_delta = QCheckBox("BOSS 死亡备选：打怪时查疲劳差值")
         self.chk_fatigue_delta.setChecked(True)
         self.chk_fatigue_delta.setToolTip(
-            "只在到达 BOSS 点开打后生效：每 N 秒点一次疲劳图标；"
+            "BOSS 死亡只看这个：到 BOSS 点开打后，每 N 秒点一次疲劳图标；"
             "相邻两次疲劳值差值 > 设定值 → 认为 BOSS 已经打完。"
-            "作为血条/图标判死的备选，防止识别不到血条一直打到超时。")
+            "BOSS 身形只用来判断有没有到点/要不要开始挂机/重新寻路，"
+            "血量/血条图标不再参与判死。")
         self.chk_fatigue_delta.toggled.connect(self._save_from_ui)
         row_delta.addWidget(self.chk_fatigue_delta)
         row_delta.addWidget(QLabel("每"))
@@ -1392,7 +1393,7 @@ class DungeonTab(QWidget):
         try:
             app.append_capped_text(
                 app.FLOW_LOG_PATH,
-                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] [副本] {text}"
+                f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {text}"
                 + chr(10),
                 app.MAX_DEBUG_LOG_BYTES)
         except Exception:
