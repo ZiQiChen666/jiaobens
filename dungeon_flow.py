@@ -1362,6 +1362,7 @@ class DungeonRunner:
         self._last_settings_text_probe = -999.0
         # 进本时的疲劳值（退出前用来核对有没有真的打完）
         self._entry_fatigue = None
+        self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
@@ -3396,7 +3397,7 @@ class DungeonRunner:
                      f"「{'、'.join(potion_keys)}」，血够了就停")
         elif hp_threshold > 0:
             self.log("自动喝药：填了「血量阈值」但没点「框血量区域」→ "
-                     "不会按血量喝，只能按固定间隔")
+                     "不会喝药（只认血量低于阈值才喝）")
         if timer_on and timer_every > 0:
             self.log(f"定时喝药：开打先按一次「{'、'.join(potion_keys)}」，之后每 "
                      f"{timer_every:.0f}s 一次")
@@ -3420,6 +3421,9 @@ class DungeonRunner:
         # 会一直打到超时才停。
         if delta_on:
             base = self.fatigue_value()
+            if base is None and self._entry_fatigue is not None:
+                base = self._entry_fatigue
+                self.log(f"[疲劳判死] 开打读不到 → 用进本基线 {base} 当对比起点")
             if base is not None:
                 prev_fatigue = int(base)
                 self.log(f"[疲劳判死] 开打基线 {base}；之后每 {delta_every:.0f}s "
@@ -3462,14 +3466,12 @@ class DungeonRunner:
                             hp_low_logged = False
                     else:
                         hp_miss += 1
-                        if hp_miss >= 3:
-                            hp_low = True
-                            if not hp_fallback_logged:
-                                hp_fallback_logged = True
-                                self.log("血量连续 3 次读不到（可能别的窗口在 OCR）"
-                                         "→ 先按固定间隔喝药兜底")
+                        hp_low = False          # 读不到血量就不喝，绝不按间隔盲喝
+                        if hp_miss == 3:
+                            self.log("血量连续 3 次读不到（可能别的窗口在 OCR）"
+                                     "→ 不喝药，等读到血量低于阈值再喝")
             else:
-                hp_low = True
+                hp_low = False                   # 没框血量区域 → 不自动喝药
             if hp_low and potion_every > 0 and elapsed >= next_potion:
                 for key in potion_keys:
                     self.game.tap(key)
@@ -3596,7 +3598,7 @@ class DungeonRunner:
                      f"「{'、'.join(potion_keys)}」，血够了就停")
         elif hp_threshold > 0:
             self.log("自动喝药：填了「血量阈值」但没点「框血量区域」→ "
-                     "不会按血量喝，只能按固定间隔")
+                     "不会喝药（只认血量低于阈值才喝）")
         if timer_on and timer_every > 0:
             self.log(f"定时喝药：开打先按一次「{'、'.join(potion_keys)}」，之后每 "
                      f"{timer_every:.0f}s 一次")
@@ -3691,14 +3693,12 @@ class DungeonRunner:
                             hp_low_logged = False
                     else:
                         hp_miss += 1
-                        if hp_miss >= 3:
-                            hp_low = True      # 读不到就按固定间隔喝，别见死不救
-                            if not hp_fallback_logged:
-                                hp_fallback_logged = True
-                                self.log("血量连续 3 次读不到（可能别的窗口在 OCR）"
-                                         "→ 先按固定间隔喝药兜底")
+                        hp_low = False          # 读不到血量就不喝，绝不按间隔盲喝
+                        if hp_miss == 3:
+                            self.log("血量连续 3 次读不到（可能别的窗口在 OCR）"
+                                     "→ 不喝药，等读到血量低于阈值再喝")
             else:
-                hp_low = True  # 没框血量就按固定间隔喝
+                hp_low = False                   # 没框血量区域 → 不自动喝药
 
             if hp_low and potion_every > 0 and elapsed >= next_potion:
                 for key in potion_keys:
@@ -3743,7 +3743,10 @@ class DungeonRunner:
           · 点完**光标停在图标上不还原**（hold_seconds，默认 3 秒），
             否则鼠标一移开游戏就把提示框收起来，OCR 永远读到空的；
           · 这 3 秒里每 poll 秒截一次图，读到就提前结束；
-          · 还是读不到就再点一次（retry，默认 2 次）。
+          · 还是读不到就再点一次（retry，默认 2 次）；
+          · 多开时整段（点击 → 按住 → OCR → 松开）都拿全局输入锁：
+            否则别的窗口一点鼠标，光标/前台被抢走，提示框立刻消失，
+            日志里就会大量出现“OCR：设置”（其实提示框没开）。
         """
         roi = self.fatigue_roi()
         if not roi:
@@ -3767,59 +3770,68 @@ class DungeonRunner:
         for attempt in range(1, tries + 1):
             if self._stopping():
                 break
-            try:
-                clicked = self.game.click_norm(pt, keep_cursor=True)
-            except TypeError:          # 兼容没有 keep_cursor 的假窗口/旧实现
-                clicked = self.game.click_norm(pt)
-            if not clicked:
-                last_msg = "点疲劳图标失败"
-            end = self.game.now() + hold
+            got_lock = _INPUT_LOCK.acquire(timeout=10.0)
+            if not got_lock:
+                last_msg = "别的窗口一直在点（等输入锁超时）"
+                continue
             got = None
-            while not self._stopping() and self.game.now() < end:
-                self.game.sleep(poll)
-                # 读疲劳的这几秒别站着发呆：继续后台平A（+拾取）
-                if keep_attacking:
-                    self.game.tap("a")
-                    if pickup_on_a:
-                        self.game.tap(pickup_key)
-                frame = self.grab()
-                if frame is None:
-                    last_msg = "截图失败"
-                    continue
-                w, h, data = frame
+            try:
                 try:
-                    rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
-                    if _OCR_LOCK.acquire(timeout=2.0):
-                        try:
-                            cur, mx, msg = app.ocr_fatigue_from_bgra(
-                                data, w, h, rect)
-                        finally:
-                            _OCR_LOCK.release()
-                    else:
-                        cur, mx, msg = None, None, "OCR 正忙（别的窗口）"
-                except Exception as exc:
-                    cur, mx, msg = (None, None,
-                                    f"疲劳识别异常：{type(exc).__name__}: {exc}")
-                last_msg = msg
-                if cur is not None:
-                    # OCR 会把 “-459” 读成 “-4591”（多一个 1），以前会拿错值
-                    # 直接判定“该去打BOSS了”。范围外就丢弃，继续等下次 OCR。
-                    if mx is None or int(mx) <= 0:
-                        last_msg = f"疲劳最大值不合理（{cur}/{mx}）→ 重试"
+                    clicked = self.game.click_norm(pt, keep_cursor=True)
+                except TypeError:      # 兼容没有 keep_cursor 的假窗口/旧实现
+                    clicked = self.game.click_norm(pt)
+                if not clicked:
+                    last_msg = "点疲劳图标失败"
+                end = self.game.now() + hold
+                while not self._stopping() and self.game.now() < end:
+                    self.game.sleep(poll)
+                    # 读疲劳的这几秒别站着发呆：继续后台平A（+拾取）
+                    if keep_attacking:
+                        self.game.tap("a")
+                        if pickup_on_a:
+                            self.game.tap(pickup_key)
+                    frame = self.grab()
+                    if frame is None:
+                        last_msg = "截图失败"
                         continue
-                    if int(cur) < -int(mx) or int(cur) > int(mx):
-                        last_msg = f"疲劳数值不合理（{cur}/{mx}）→ 重试"
-                        self.log(f"疲劳 OCR 读到 {cur}/{mx}，超出范围 → 不用这次结果")
-                        continue
-                    got = (cur, mx, msg)
-                    break
-            # 松开：光标/前台还给你
-            fn = getattr(self.game, "release_hold", None)
-            if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    pass
+                    w, h, data = frame
+                    try:
+                        rect = app.roi_from_norm(
+                            tuple(float(v) for v in roi), w, h)
+                        if _OCR_LOCK.acquire(timeout=2.0):
+                            try:
+                                cur, mx, msg = app.ocr_fatigue_from_bgra(
+                                    data, w, h, rect)
+                            finally:
+                                _OCR_LOCK.release()
+                        else:
+                            cur, mx, msg = None, None, "OCR 正忙（别的窗口）"
+                    except Exception as exc:
+                        cur, mx, msg = (None, None,
+                                        f"疲劳识别异常：{type(exc).__name__}: {exc}")
+                    last_msg = msg
+                    if cur is not None:
+                        # OCR 会把 “-459” 读成 “-4591”（多一个 1），以前会拿错值
+                        # 直接判定“该去打BOSS了”。范围外就丢弃，继续等下次 OCR。
+                        if mx is None or int(mx) <= 0:
+                            last_msg = f"疲劳最大值不合理（{cur}/{mx}）→ 重试"
+                            continue
+                        if int(cur) < -int(mx) or int(cur) > int(mx):
+                            last_msg = f"疲劳数值不合理（{cur}/{mx}）→ 重试"
+                            self.log(f"疲劳 OCR 读到 {cur}/{mx}，"
+                                     "超出范围 → 不用这次结果")
+                            continue
+                        got = (cur, mx, msg)
+                        break
+            finally:
+                # 松开：光标/前台还给你（必须在释放输入锁之前做）
+                fn = getattr(self.game, "release_hold", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                _INPUT_LOCK.release()
             if got:
                 self._last_fatigue_value = got[0]
                 if attempt > 1 or self.verbose:
@@ -3889,12 +3901,14 @@ class DungeonRunner:
     def _remember_entry_fatigue(self, where: str = "") -> None:
         """记录“点进入按钮之前”的疲劳值，退出副本前拿它核对。"""
         self._entry_fatigue = None
+        self._entry_fatigue_checked = False
         cfg = self.p.get("fatigue") or {}
         if not cfg.get("enabled", True):
             self.log("[疲劳] 疲劳检测没开 → 退出前不核对疲劳")
             return
         if not hasattr(self.game, "client_size"):   # 自检假窗口
             return
+        self._entry_fatigue_checked = True
         value = self.fatigue_value()
         if value is None:
             value = getattr(self, "_last_fatigue_value", None)
@@ -3912,22 +3926,27 @@ class DungeonRunner:
         if self._stopping():
             return
         entry = getattr(self, "_entry_fatigue", None)
-        if entry is None:
-            self.log("[疲劳] 没有进本基线 → 按原流程退出")
-            return
+        checked = bool(getattr(self, "_entry_fatigue_checked", False))
         need = self._fatigue_exit_gain()
-        current = self.fatigue_value()
-        if current is not None:
-            gain = int(current) - int(entry)
-            if gain > need:
-                self.log(f"[疲劳] 进本 {entry} → 现在 {current}，涨了 {gain}"
-                         f" > {need} → 可以退出")
+        if entry is None:
+            if not checked:
+                self.log("[疲劳] 没有进本基线（不是自动进本）→ 按原流程退出")
                 return
-            self.log(f"[疲劳] 进本 {entry} → 现在 {current}，只涨了 {gain}"
-                     f"（要求 > {need}）→ 先不退出，原地挂机到超时")
-        else:
-            self.log("[疲劳] 读不到当前疲劳 → 不能确认打完，"
+            self.log("[疲劳] 进本时没读到疲劳值 → 不能确认打完，"
                      "先不退出，原地挂机到超时")
+        else:
+            current = self.fatigue_value()
+            if current is not None:
+                gain = int(current) - int(entry)
+                if gain > need:
+                    self.log(f"[疲劳] 进本 {entry} → 现在 {current}，涨了 {gain}"
+                             f" > {need} → 可以退出")
+                    return
+                self.log(f"[疲劳] 进本 {entry} → 现在 {current}，只涨了 {gain}"
+                         f"（要求 > {need}）→ 先不退出，原地挂机到超时")
+            else:
+                self.log("[疲劳] 读不到当前疲劳 → 不能确认打完，"
+                         "先不退出，原地挂机到超时")
 
         loop = self.p.get("loop") or {}
         try:
@@ -3952,7 +3971,7 @@ class DungeonRunner:
         if self._stopping():
             return
         final = self.fatigue_value()
-        if final is not None:
+        if final is not None and entry is not None:
             gain = int(final) - int(entry)
             self.log(f"[疲劳] 挂机到超时：进本 {entry} → 现在 {final}，涨了 {gain}"
                      + ("（够了）" if gain > need else "（还不够，但按超时退出）"))
@@ -3996,6 +4015,7 @@ class DungeonRunner:
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
                 self._entry_fatigue = None
+                self._entry_fatigue_checked = False
                 return True
             if self.wait_anchor(spec, timeout, poll, "退出确认弹窗"):
                 self.log("点「确认」→ 等退出加载")
@@ -4004,6 +4024,7 @@ class DungeonRunner:
                 self.game.sleep(confirm_wait)
                 self.game.sleep(settle)
                 self._entry_fatigue = None
+                self._entry_fatigue_checked = False
                 return True
             self.log(f"没识别到退出确认弹窗（等了 {timeout:.0f}s），再点一次「退出副本」")
         self.log(f"退出失败：{attempts} 次都没识别到退出确认弹窗")

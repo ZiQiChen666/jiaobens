@@ -1085,6 +1085,22 @@ check("退出前读不到疲劳 → 也不退，原地挂机到超时",
       len(_waits) == 2 and any("读不到当前疲劳" in l for l in logs_exit),
       str(logs_exit[-3:]))
 
+# 进本时就没读到基线（但确实是自动进本）→ 也不能直接退
+r_exit._entry_fatigue = None
+r_exit._entry_fatigue_checked = True
+r_exit.fatigue_value = lambda: None
+r_exit._wait_for_fatigue_before_exit()
+check("进本时没读到疲劳 → 也不退，原地挂机到超时",
+      len(_waits) == 3 and any("进本时没读到疲劳" in l for l in logs_exit),
+      str(logs_exit[-3:]))
+
+# 不是自动进本（试跑/手动退出）→ 不拦
+r_exit._entry_fatigue = None
+r_exit._entry_fatigue_checked = False
+r_exit._wait_for_fatigue_before_exit()
+check("不是自动进本（没有基线）→ 不拦退出",
+      len(_waits) == 3, str(logs_exit[-2:]))
+
 # ---- hp_now：现拍 + OCR 串行 ----------------------------------------
 g_fresh = FakeGame()
 r_fresh = df.DungeonRunner(g_fresh, build_profile(), log=lambda _s: None)
@@ -1255,9 +1271,10 @@ r_fb = df.DungeonRunner(g_fb, p_fb, log=logs_fb.append)
 r_fb.hp_now = lambda: None          # 模拟"多开抢不到 OCR"
 r_fb.combat(20.0, desc="喝药兜底")
 _med_fb = [a[1] for a in g_fb.actions if a[0] == "tap" and a[1] in ("q", "w", "e")]
-check("血量读不到时兜底喝药（按间隔也按 Q/W/E）", len(_med_fb) >= 3,
-      str(_med_fb[:9]))
-check("兜底有日志说明", any("兜底" in l for l in logs_fb),
+check("血量读不到 → 不盲喝药（不能按固定间隔一直喝）",
+      len(_med_fb) == 0, str(_med_fb[:9]))
+check("日志说明读不到血就不喝",
+      any("不喝药" in l for l in logs_fb),
       str([l for l in logs_fb if "喝药" in l][:3]))
 
 # ---- 画面不动了才识别（走路的帧不算）----

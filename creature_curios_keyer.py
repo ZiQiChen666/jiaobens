@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.29.2"
+APP_VERSION = "3.29.3"
 APP_VERSION_DATE = "2026-12-03"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -689,8 +689,10 @@ def ocr_fatigue_from_bgra(
 
         # OCR 有时会把中间的 “/” 识别成 “-”，所以分隔符同时接受 / - | l I。
         # 必须同时匹配到“当前…值”，避免把其它 UI 上的 x/y 数字误当成疲劳值。
+        # OCR 会把“当前疲劳值”读成“当疫劳值”“当前疫劳值”等，所以
+        # “当前”允许只认到“当”，中间的字不管，只要后面有“值”+ 数字/数字。
         match = re.search(
-            r"当前[^0-9:：]{0,8}值:?([-一]?\d{1,5})[-/|lI]([-一]?\d{1,5})",
+            r"(?:当前|当)[^0-9:：]{0,10}值:?([-一]?\d{1,5})[-/|lI]([-一]?\d{1,5})",
             compact,
         )
         if match is None:
