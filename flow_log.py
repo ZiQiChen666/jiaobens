@@ -37,8 +37,8 @@ except Exception:  # pragma: no cover - 单独跑本文件时也能用
 
 
 TRACE_DIR_NAME = "trace"
-KEEP_FILES = 30          # 最多保留 30 轮（每轮 1 个 .jsonl + 1 个 .log）
-MAX_LOG_BYTES = 4 * 1024 * 1024   # 单个 .log 最多 4MB
+KEEP_FILES = 10          # 最多保留 10 轮（每轮 1 个 .jsonl + 1 个 .log）
+MAX_LOG_BYTES = 1024 * 1024       # 单个 .log 最多 1MB（4 开时省内存）
 
 _IO_LOCK = threading.Lock()
 

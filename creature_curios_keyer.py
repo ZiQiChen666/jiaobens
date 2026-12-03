@@ -127,7 +127,7 @@ from raw_input_recorder import RawMouseRecorder
 
 APP_NAME = "CreatureCurios 后台按键器"
 # 版本号：改功能就往上加，同时更新 version_info.txt、README.md、CHANGELOG.md
-APP_VERSION = "3.29.4"
+APP_VERSION = "3.29.5"
 APP_VERSION_DATE = "2026-12-03"
 WINDOW_TITLE_KEYWORD = "CreatureCurios"
 
@@ -188,13 +188,29 @@ PLAYER_DEBUG_PATH = os.path.join(_data_folder(), "player_debug.log")
 FLOW_LOG_PATH = os.path.join(_data_folder(), "flow_debug.log")
 
 
-MAX_DEBUG_LOG_BYTES = 2 * 1024 * 1024   # 单个调试日志最多 2MB
+MAX_DEBUG_LOG_BYTES = 512 * 1024        # 单个调试日志最多 512KB
+# 以前是 2MB：每写一行都要 getsize + 超了就整个文件读一遍再重写，
+# 4 开时日志量很大，这个函数本身就很费 CPU/内存。
 MAX_SMALL_LOG_BYTES = 512 * 1024        # 小日志（startup/boss/crash）最多 512KB
+
+
+# 上一次裁剪之后又写了多少字节；没超过 max_bytes//4 就不去 stat/裁剪，
+# 避免每写一行都做一次 stat + 可能的大文件重写。
+_CAP_COUNTER: dict = {}
 
 
 def _cap_file(path: str, max_bytes: int = MAX_DEBUG_LOG_BYTES) -> None:
     """文件太大就只保留最后一半，防止日志/调试输出无限变大。"""
     try:
+        pending = _CAP_COUNTER.get(path, 0)
+        if pending < max(64 * 1024, int(max_bytes) // 4):
+            # 没攒够，但如果文件本身已经远超上限（旧文件/一次写很多），也要裁
+            try:
+                if os.path.getsize(path) <= int(max_bytes) * 2:
+                    return
+            except OSError:
+                return
+        _CAP_COUNTER[path] = 0
         size = os.path.getsize(path)
         if size <= max_bytes:
             return
@@ -219,6 +235,7 @@ def append_capped_text(path: str, text: str,
     try:
         with open(path, "a", encoding="utf-8") as f:
             f.write(text)
+        _CAP_COUNTER[path] = _CAP_COUNTER.get(path, 0) + len(text)
         _cap_file(path, max_bytes)
     except Exception:
         pass
@@ -618,13 +635,24 @@ _OCR_LOCK = threading.Lock()
 _OCR_ENGINE = None
 
 
+# OCR 引擎只建一次；限制 ONNX 线程数，4 开时不会把 CPU 全占满（原来默认
+# 用满所有核，同时四份推理 → 明显卡顿）。
+_OCR_THREADS = max(1, min(4, (os.cpu_count() or 4) // 2))
+
+
 def _get_ocr_engine():
     global _OCR_ENGINE
     with _OCR_LOCK:
         if _OCR_ENGINE is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            _OCR_ENGINE = RapidOCR()
+            try:
+                kw = {"intra_op_num_threads": _OCR_THREADS,
+                      "inter_op_num_threads": 1}
+                _OCR_ENGINE = RapidOCR(**kw)
+            except TypeError:
+                # 老版本 rapidocr 不接受这些参数：退回默认构造
+                _OCR_ENGINE = RapidOCR()
         return _OCR_ENGINE
 
 

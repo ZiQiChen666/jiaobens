@@ -312,14 +312,14 @@ class UnreachableGame(FakeGame):
         return super().click_norm(point)
 
 
-_real_full = df.DungeonRunner.ocr_full_text
+_real_full = df.DungeonRunner.ocr_map_text
 
 
 def _fake_full(self, frame=None):
     return "该位置无法到达 2星痕旧梦 赤砂荒原" if self.game.unreachable else ""
 
 
-df.DungeonRunner.ocr_full_text = _fake_full
+df.DungeonRunner.ocr_map_text = _fake_full
 try:
     p_un = build_profile()
     p_un["farm"]["travel_wait"] = 1.0
@@ -344,7 +344,93 @@ try:
     check("只是画面没变（无硬证据）→ 不重试点，直接返回",
           g_un2.click_count == 1, str(g_un2.click_count))
 finally:
-    df.DungeonRunner.ocr_full_text = _real_full
+    df.DungeonRunner.ocr_map_text = _real_full
+
+# ---- 5c) 「寻路没到 BOSS」兜底：打很久疲劳涨幅很小/为负 → 重新点 BOSS 点 ----
+anc_p = build_profile()
+anc_p["loop"] = dict(anc_p["loop"], boss_seconds=6.0,
+                     nav_lost_seconds=5.0, nav_lost_gain=50, nav_retry=2,
+                     fatigue_delta_enabled=False)
+anc_g = FakeGame()
+anc_g.state["body"] = True
+
+
+def _fake_fight(self):
+    """假装打完了，但疲劳一直在掉（在打小怪）。"""
+    self._fight_death_reason = "按时间停"
+    self._fight_fatigue_gain = -32
+    self._fight_start_fatigue = 137
+    self._fight_seconds_limit = 6.0
+    self._fight_elapsed = 6.0
+    return True
+
+
+_go_calls = {"n": 0}
+_real_goto_boss = df.DungeonRunner.goto_boss_point
+
+
+def _fake_goto_boss(self):
+    _go_calls["n"] += 1
+    return True
+
+
+anc_logs = []
+_anc = df.DungeonRunner(anc_g, anc_p, log=anc_logs.append)
+_anc.goto_boss_point = lambda: _fake_goto_boss(_anc)
+_anc.fight_until_finish = lambda: _fake_fight(_anc)
+_anc.run_loops()
+check("寻路没到 BOSS（疲劳涨幅 -32）→ 回地图重点重试（共 3 次 = 1+2）",
+      _go_calls["n"] == 3, str(_go_calls["n"]))
+check("日志写明「根本没走到 BOSS 点」",
+      any("根本没走到 BOSS 点" in l for l in anc_logs),
+      str([l for l in anc_logs if "BOSS" in l][:2]))
+
+# 疲劳涨幅够（真打完了）→ 不重试
+_go_calls["n"] = 0
+
+
+def _fake_fight_ok(self):
+    self._fight_death_reason = "按时间停"
+    self._fight_fatigue_gain = 120
+    self._fight_seconds_limit = 6.0
+    self._fight_elapsed = 6.0
+    return True
+
+
+_anc2 = df.DungeonRunner(anc_g, anc_p, log=lambda _s: None)
+_anc2.goto_boss_point = lambda: _fake_goto_boss(_anc2)
+_anc2.fight_until_finish = lambda: _fake_fight_ok(_anc2)
+_anc2.run_loops()
+check("疲劳涨幅 120（真的打了 BOSS）→ 不重试", _go_calls["n"] == 1,
+      str(_go_calls["n"]))
+
+# 疲劳差值已判死 → 优先级最高，不重试
+_go_calls["n"] = 0
+
+
+def _fake_fight_delta(self):
+    self._fight_death_reason = "疲劳差值"
+    self._boss_dead_confirmed = True
+    self._fight_fatigue_gain = 80
+    self._fight_seconds_limit = 6.0
+    self._fight_elapsed = 6.0
+    return True
+
+
+_anc3 = df.DungeonRunner(anc_g, anc_p, log=lambda _s: None)
+_anc3.goto_boss_point = lambda: _fake_goto_boss(_anc3)
+_anc3.fight_until_finish = lambda: _fake_fight_delta(_anc3)
+_anc3.run_loops()
+check("疲劳差值判死过 → 不重试", _go_calls["n"] == 1, str(_go_calls["n"]))
+
+# ---- 5d) 地图界面 OCR 关键字：实际读到的「当前位置」也要认 -------------
+_map_runner = df.DungeonRunner(FakeGame(), build_profile(), log=lambda _s: None)
+check("OCR「当前位置」→ 认出是地图界面",
+      _map_runner.text_looks_like_map(
+          "Zake 杂货铺 制作组 1700/2304 地图 说明 当前位置 暂无任务") is True)
+check("OCR 游戏世界（没有地图字样）→ 不算地图",
+      _map_runner.text_looks_like_map(
+          "获得了【优秀的冰牙蓝之牙】 击杀小怪") is False)
 
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()

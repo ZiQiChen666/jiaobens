@@ -53,7 +53,7 @@ except ImportError:  # pragma: no cover
 
 PROFILE_NAME = "dungeon_profile.json"
 SNAPSHOT_DIR_NAME = "runs"
-SNAPSHOT_KEEP = 100          # runs 里最多留多少张 png（不然跑一晚上几个 G）
+SNAPSHOT_KEEP = 30           # runs 里最多留多少张 png（1 张约 1.2MB；多开时很占盘）
 DUNGEON_DIR_NAME = "dungeons"
 ACTIVE_NAME_FILE = "dungeon_active.txt"
 
@@ -187,6 +187,11 @@ DEFAULT_PROFILE: dict = {
         # 不够就原地挂机到 fatigue_exit_wait 秒（0 = 用 boss_seconds）再退。
         "fatigue_exit_gain": 60,
         "fatigue_exit_wait": 0.0,
+        # 寻路失败兜底：进本后打了这么久，疲劳涨幅还不够 → 说明根本没到 BOSS
+        # （在打小怪/原地空砍）。这时回地图重新点 BOSS 点重试，还不行就退本。
+        "nav_lost_seconds": 250.0,
+        "nav_lost_gain": 50,
+        "nav_retry": 2,
     },
     "warehouse": {
         "enabled": True,
@@ -677,6 +682,11 @@ def signature(patch: np.ndarray, grid: int = 12) -> list[float]:
     """把区域降采样成 grid×grid 灰度特征，用于锚点比对。"""
     if patch.size == 0:
         return []
+    # 先缩小再转 float32：大区域（比如 BOSS 身形）整块转 float 很费内存
+    if patch.shape[0] > 64 or patch.shape[1] > 64:
+        sy = max(1, patch.shape[0] // 64)
+        sx = max(1, patch.shape[1] // 64)
+        patch = patch[::sy, ::sx]
     gray = patch.astype(np.float32).mean(axis=2)
     h, w = gray.shape
     gh = max(1, min(int(grid), h))
@@ -797,9 +807,16 @@ class WinGame:
             os.makedirs(self.snapshot_dir, exist_ok=True)
             stamp = datetime.datetime.now().strftime("%H%M%S")
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)[:40]
-            # 多开时 runs/ 是共用的：文件名带窗口句柄，避免几个窗口的截图混在一起
-            img.save(os.path.join(
-                self.snapshot_dir, f"{stamp}_{int(self.hwnd):X}_{safe}.png"))
+            # 多开时 runs/ 是共用的：文件名带窗口句柄，避免几个窗口的截图混在一起。
+            # 成功路径的截图（点击前/点击后）压成 JPEG 一半体积；失败截图保留 PNG
+            # 方便看细节。原来的 PNG 每张 ~1.2MB，4 开跑一晚能写出好几个 G。
+            path_base = os.path.join(
+                self.snapshot_dir, f"{stamp}_{int(self.hwnd):X}_{safe}")
+            keep_png = (not safe.startswith("点击"))
+            if keep_png:
+                img.save(path_base + ".png")
+            else:
+                img.save(path_base + ".jpg", quality=70, optimize=False)
             self._snapshot_count += 1
             # 每次都清一下：多开时每个线程各算各的，只靠 %20 会越攒越多
             _prune_snapshots(self.snapshot_dir)
@@ -1369,6 +1386,12 @@ class DungeonRunner:
         self._last_fight_limit = 0.0
         # 这一轮 BOSS 是否已经被「疲劳差值」确认打完（确认了就直接退，不再拦）
         self._boss_dead_confirmed = False
+        # 一次 BOSS 战的结果（给“寻路没到 BOSS”的兜底判断用）
+        self._fight_death_reason = ""
+        self._fight_fatigue_gain = None
+        self._fight_start_fatigue = None
+        self._fight_seconds_limit = 0.0
+        self._fight_elapsed = 0.0
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -1459,17 +1482,20 @@ class DungeonRunner:
         return frame
 
     def frame_diff(self, a, b) -> float:
-        """两张截图不一样的程度（0=完全一样，1=差很多）。用于判断“人停下来了没”。"""
+        """两张截图不一样的程度（0=完全一样，1=差很多）。用于判断“人停下来了没”。
+
+        先降采样再转 int16：以前是先把 1280x720x3 整块转成 int16（每帧约 5MB），
+        每个窗口每 0.2 秒一次，4 开时既慢又费内存。
+        """
         try:
             w = min(a[0], b[0])
             h = min(a[1], b[1])
-            pa = frame_array(a)[:h, :w, :3].astype(np.int16)
-            pb = frame_array(b)[:h, :w, :3].astype(np.int16)
             step_y = max(1, h // 32)
             step_x = max(1, w // 32)
-            pa = pa[::step_y, ::step_x]
-            pb = pb[::step_y, ::step_x]
-            return float(np.abs(pa - pb).mean() / 255.0)
+            pa = frame_array(a)[::step_y, ::step_x, :3]
+            pb = frame_array(b)[::step_y, ::step_x, :3]
+            return float(np.abs(pa.astype(np.int16)
+                                - pb.astype(np.int16)).mean() / 255.0)
         except Exception:
             return 1.0
 
@@ -2063,6 +2089,55 @@ class DungeonRunner:
 
     # -- 动作 --
     # -- 动作 --
+    # 地图界面 OCR 里会出现的字（旧代码只认「当前所在」，但实际 OCR 读到的是
+    # 「当前位置」，所以 23:10 那次地图明明还开着却判定成“像游戏世界”）
+    MAP_TEXT_KEYS = ("当前位置", "当前所在", "自动寻路", "传送门", "危险区域",
+                     "任务目标", "地图", "说明", "杂货铺")
+
+    def text_looks_like_map(self, text) -> bool:
+        """整屏 OCR 文本像不像「地图界面还开着」。"""
+        t = str(text or "")
+        if not t:
+            return False
+        return any(k in t for k in self.MAP_TEXT_KEYS)
+
+    def ocr_map_text(self, frame=None) -> str:
+        """只看「地图界面」那一块（比全屏快很多，也不用整屏缩放）。
+
+        地图开着时，说明/当前位置/传送门这些字都在右下那块；只框这一小块，
+        OCR 面积是整屏的 1/4 左右，4 开同时跑也不会把 CPU/内存吃满。
+        拿不到地图区域配置时退回整屏。
+        """
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        roi = (self.p.get("detect") or {}).get("map_ocr_roi")
+        try:
+            if roi and len(roi) == 4:
+                x, y, rw, rh = app.roi_from_norm(
+                    tuple(float(v) for v in roi), w, h)
+                if rw >= 40 and rh >= 20:
+                    rect = (x, y, rw, rh)
+                else:
+                    rect = None
+            else:
+                rect = None
+        except Exception:
+            rect = None
+        if rect is None:
+            # 默认右下角（地图说明/当前位置所在）
+            rect = (int(w * 0.55), int(h * 0.15), int(w * 0.45), int(h * 0.85))
+        try:
+            if not _OCR_LOCK.acquire(timeout=3.0):
+                return ""
+            try:
+                return app.ocr_text_from_bgra(data, w, h, rect) or ""
+            finally:
+                _OCR_LOCK.release()
+        except Exception:
+            return ""
+
     def ocr_full_text(self, frame=None) -> str:
         """整屏 OCR（**只用于排查问题**，不参与任何判定）。"""
         fr = self.grab() if frame is None else frame
@@ -2474,20 +2549,20 @@ class DungeonRunner:
                 bad = False
                 if 0.0 <= d2 < 0.10:
                     self.game.snapshot(f"fail_没走动_{desc}")
-                    txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
+                    # 只看地图那一小块（全屏 OCR 很吃 CPU/内存，4 开时更明显）
+                    txt = self.ocr_map_text(fr2).strip().replace(chr(10), " ")
                     self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                    looks_map = self.text_looks_like_map(txt)
                     if st is not None:
-                        st.metric(ocr_像地图=bool(("当前所在" in txt)
-                                                  or ("自动寻路" in txt)),
-                                  ocr=txt[:60])
+                        st.metric(ocr_像地图=looks_map, ocr=txt[:60])
                     if "无法到达" in txt:
                         bad = True
                         self.log("[寻路][诊断] 游戏提示「该位置无法到达」→ "
                                  "换附近的地图点重点（不能站在原地打怪）")
-                    elif ("当前所在" in txt) or ("自动寻路" in txt):
+                    elif looks_map:
                         bad = True
-                        self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
-                                 "（或者地图没关/没开），换附近点重点")
+                        self.log("[寻路][诊断] OCR 认到地图界面（地图还开着）→ "
+                                 "点没落到地图上，换附近点重点")
                     else:
                         self.log("[寻路][诊断] OCR 没认到地图界面 → 画面更像游戏世界"
                                  "（说明点在世界里，角色只是没走到）")
@@ -3452,6 +3527,8 @@ class DungeonRunner:
         death_reason = "按时间停"
         prev_fatigue = None
         next_fatigue = delta_every
+        fight_start_fatigue = None     # 开打时的疲劳（兜底判断用）
+        fight_gain = None              # 这次打完疲劳涨了多少
 
         # 开打前先读一次基线：否则 BOSS 15 秒内就死了，第一次 15s 读只能记基线，
         # 会一直打到超时才停。
@@ -3462,6 +3539,7 @@ class DungeonRunner:
                 self.log(f"[疲劳判死] 开打读不到 → 用进本基线 {base} 当对比起点")
             if base is not None:
                 prev_fatigue = int(base)
+                fight_start_fatigue = int(base)
                 self.log(f"[疲劳判死] 开打基线 {base}；之后每 {delta_every:.0f}s "
                          f"对比一次，差值 > {delta_kill} 算打完")
             else:
@@ -3527,6 +3605,9 @@ class DungeonRunner:
                 next_fatigue = elapsed + delta_every
                 current, maximum, _msg = self.fatigue_check(keep_attacking=True)
                 if current is not None:
+                    if fight_start_fatigue is None:
+                        fight_start_fatigue = int(current)
+                    fight_gain = int(current) - int(fight_start_fatigue)
                     if prev_fatigue is None:
                         prev_fatigue = int(current)
                         self.log(f"[疲劳判死] 记下基线 {current}/{maximum}"
@@ -3552,16 +3633,88 @@ class DungeonRunner:
             self.game.sleep(interval)
 
         self.stop_ocr_worker()
+        self._fight_death_reason = death_reason
+        self._fight_fatigue_gain = fight_gain
+        self._fight_start_fatigue = fight_start_fatigue
+        self._fight_seconds_limit = seconds
+        self._fight_elapsed = self.game.now() - start
+        if fight_gain is not None:
+            self.log(f"[打BOSS] 一共打了 {self.game.now() - start:.0f}s，疲劳从 "
+                     f"{fight_start_fatigue} 变成 {fight_start_fatigue + fight_gain}"
+                     f"（涨幅 {fight_gain:+d}），判死={death_reason}")
         if st is not None:
             st.ok(用时=round(self.game.now() - start, 0),
-                  判死=death_reason)
+                  判死=death_reason,
+                  疲劳涨幅=(fight_gain if fight_gain is not None else "没读到"))
         return True
 
-    def run_loops(self) -> bool:
-        """②③ 走到 BOSS 点 → 打怪到完成。"""
-        if not self.goto_boss_point():
+    def fight_nav_lost(self) -> bool:
+        """这次“打完 BOSS”其实没到 BOSS 点吗？
+
+        典型的“寻路失败”：进本后一直在原地打小怪，疲劳一直在**减少**
+        （日志里 137 → 105）。判断依据（任一成立就算没到 BOSS）：
+          · 打了超过 nav_lost_seconds（默认 250s）还是“按时间停”；
+          · 疲劳涨幅 <= nav_lost_gain（默认 50），甚至还是负的。
+        疲劳差值判死 / BOSS 真死的不算（`_boss_dead_confirmed` 优先）。
+        """
+        if getattr(self, "_boss_dead_confirmed", False):
             return False
-        return self.fight_until_finish()
+        if str(self._fight_death_reason or "") == "疲劳差值":
+            return False
+        loop = self.p.get("loop") or {}
+        try:
+            need_sec = max(5.0, float(loop.get("nav_lost_seconds", 250.0) or 0))
+        except (TypeError, ValueError):
+            need_sec = 250.0
+        try:
+            need_gain = int(loop.get("nav_lost_gain", 50) or 0)
+        except (TypeError, ValueError):
+            need_gain = 50
+        gain = self._fight_fatigue_gain
+        used = float(getattr(self, "_fight_elapsed", 0.0) or 0.0)
+        if gain is None:
+            # 疲劳一次都没读到：只能按时间判断
+            return used >= need_sec
+        if used >= need_sec and gain <= need_gain:
+            return True
+        # 打了一半时间以上、疲劳还在往下掉（打的是小怪 / 原地空砍）
+        return used >= max(5.0, need_sec * 0.5) and gain < 0
+
+    def run_loops(self) -> bool:
+        """②③ 走到 BOSS 点 → 打怪到完成。
+
+        兜底：如果“打完了”但疲劳涨幅很小 / 一直是负的，说明根本没走到 BOSS
+        （在打小怪），回去重新点 BOSS 点重试（nav_retry 次），还不行就退本，
+        避免在一个副本里空砍几分钟。
+        """
+        try:
+            retries = max(0, int((self.p.get("loop") or {})
+                                 .get("nav_retry", 2) or 0))
+        except (TypeError, ValueError):
+            retries = 2
+        for attempt in range(1, retries + 2):
+            if self._stopping():
+                return False
+            if not self.goto_boss_point():
+                return False
+            if not self.fight_until_finish():
+                return False
+            if not self.fight_nav_lost():
+                return True
+            self.log(f"⚠ 打了 {self._fight_seconds_limit:.0f}s，疲劳涨幅 "
+                     f"{(self._fight_fatigue_gain if self._fight_fatigue_gain is not None else '没读到')}"
+                     f" → 判断「根本没走到 BOSS 点」（在打小怪）")
+            if attempt > retries:
+                self.log(f"已经重试 {retries} 次还是没到 BOSS → 这轮就这样，"
+                         "先退本，下一轮重新进")
+                try:
+                    self.game.snapshot("fail_寻路没到BOSS")
+                except Exception:
+                    pass
+                return True
+            self.log(f"回地图重新点 BOSS 点（第 {attempt}/{retries} 次重试）")
+            self.gap("寻路重试缓冲")
+        return True
 
     def farm_round(self) -> bool:
         """挂机：在「打怪点」一直打，每 fatigue_every 秒查一次疲劳。
@@ -4496,7 +4649,8 @@ def find_window(keyword: str) -> Optional[int]:
 def _prune_snapshots(folder: str, keep: int = SNAPSHOT_KEEP) -> None:
     """runs 目录只保留最近 keep 张 png。"""
     try:
-        names = [n for n in os.listdir(folder) if n.lower().endswith(".png")]
+        names = [n for n in os.listdir(folder)
+                 if n.lower().endswith((".png", ".jpg"))]
         if len(names) <= keep:
             return
         paths = [os.path.join(folder, n) for n in names]
@@ -4513,7 +4667,8 @@ def _prune_snapshots(folder: str, keep: int = SNAPSHOT_KEEP) -> None:
 def snapshot_dir() -> str:
     folder = os.path.join(app._data_folder(), SNAPSHOT_DIR_NAME)
     os.makedirs(folder, exist_ok=True)
-    # 每次取目录时顺手清一下（多开/重开也不会无限往回攒）
+    # 每次取目录时顺手清一下（多开/重开也不会无限往回攒）。
+    # 老版本留了 100 张 PNG（约 114MB），这里会把它们裁到新的上限。
     _prune_snapshots(folder)
     return folder
 
