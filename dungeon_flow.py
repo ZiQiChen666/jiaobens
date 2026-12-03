@@ -1367,6 +1367,8 @@ class DungeonRunner:
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
         self._last_fight_limit = 0.0
+        # 这一轮 BOSS 是否已经被「疲劳差值」确认打完（确认了就直接退，不再拦）
+        self._boss_dead_confirmed = False
         self.log_tag = "[副本]"
         self._switch_to: Optional[str] = None
         self._mode: Optional[str] = None   # 联动模式：farm / boss
@@ -2398,12 +2400,18 @@ class DungeonRunner:
               arrived_spec: Optional[dict] = None,
               watch_spec: Optional[dict] = None,
               watch_desc: Optional[str] = None,
-              sleep_after: bool = True) -> bool:
+              sleep_after: bool = True,
+              radius: float = 0.02) -> bool:
         """点地图点位 → 边走边看（可传要盯的锚点）→ 最多等 wait 秒。
 
         watch_spec：路上要盯的东西（比如 BOSS 身形 / 进入弹窗），
                    一出现就立刻返回 True，不用等走完。
         sleep_after：没盯到东西时，要不要把剩余时间等完（进本那边不等）。
+        radius：这一下没走动 / 游戏提示“该位置无法到达”时，在周围微调重点的半径。
+
+        判“没走动”：点完 0.6s / 1.2s 画面变化都 < 0.10，或者是点地图但 OCR
+        认到地图还开着 / 提示「该位置无法到达」。这时**不会站着干等**，
+        会立刻换个附近的点重点一次（最多 3 次），避免“停在原地打怪”。
         """
         st = self.trace.start("寻路", 描述=desc,
                              点=(float(point[0]), float(point[1])) if point else None,
@@ -2414,77 +2422,104 @@ class DungeonRunner:
                 st.fail("没有标定点")
             return False
         self.ensure_mount()
-        self.log(f"点「{desc}」({float(point[0]):.3f}, {float(point[1]):.3f})"
-                 f" → 边走边看（最多 {wait:.0f}s）")
-        # 整段「切前台 → 开地图 → 点地图」拿住输入锁：多开时别的窗口
-        # 不能在这中间把前台/光标抢走，避免地图开了但点没落到本窗口。
-        with _INPUT_LOCK:
-            if not self.open_map():
-                self.log(f"「{desc}」：开地图失败（没抢到前台）→ 这次不点，避免走偏")
-                if st is not None:
-                    st.fail("开图失败（没抢到前台）", 开图=False)
-                return False
-            map_ref = self._last_map_frame
-            self.game.snapshot(f"点击前_{desc}")
-            if not self._click_map_point(point, map_ref):
-                self.log(f"点击「{desc}」失败")
-                self.game.snapshot(f"fail_点击_{desc}")
-                if st is not None:
-                    st.fail("点击失败", **self.last_click_info)
-                return False
-            # 点完看画面有没有动：0.6s / 1.2s 都没变化 = 这一下没生效
-            self.game.sleep(0.6)
-            fr1 = self.grab()
-            self.game.sleep(0.6)
-            fr2 = self.grab()
-            d1 = (self.frame_diff(map_ref, fr1)
-                  if map_ref is not None and fr1 is not None else -1.0)
-            d2 = (self.frame_diff(map_ref, fr2)
-                  if map_ref is not None and fr2 is not None else -1.0)
-            moved = "角色应该在走（画面变了）" if d2 >= 0.10 else (
-                "画面几乎没变 → 这一下可能没生效（点空了/在后台）")
-            self.log(f"[寻路] 点完 0.6s 变化 {d1:.2f} / 1.2s {d2:.2f} → {moved}")
-            if st is not None:
-                st.metric(d06=round(d1, 3), d12=round(d2, 3),
-                          走动=moved,
-                          前台=self.last_click_info.get("前台"),
-                          压着=self.last_click_info.get("压着"),
-                          屏幕=self.last_click_info.get("屏幕"))
-            if 0.0 <= d2 < 0.10:
-                self.game.snapshot(f"fail_没走动_{desc}")
-                txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
-                self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
-                if st is not None:
-                    st.metric(ocr_像地图=bool(("当前所在" in txt)
-                                              or ("自动寻路" in txt)),
-                              ocr=txt[:60])
-                if ("当前所在" in txt) or ("自动寻路" in txt):
-                    self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
-                             "（或者地图没关/没开）")
-                else:
-                    self.log("[寻路][诊断] OCR 没认到地图界面 → 画面更像游戏世界"
-                             "（说明点在世界里，角色只是没走到）")
-            else:
-                self.game.snapshot(f"点击后_{desc}")
-            self.release_focus()
-            self.after_map_click(reference=map_ref)
 
         watch = watch_spec if (watch_spec or {}).get("roi") else arrived_spec
-        name = watch_desc or (f"{desc}到达标记" if watch is arrived_spec else f"{desc}目标")
-        start = self.game.now()
-        if (watch or {}).get("roi"):
-            if self.wait_anchor_still(watch, wait, name):
+        name = (watch_desc
+                or (f"{desc}到达标记" if watch is arrived_spec else f"{desc}目标"))
+        tries = 3
+        for attempt in range(1, tries + 1):
+            if self._stopping():
+                return False
+            pt = self._offset_point(point, attempt - 1, radius)
+            self.log(f"点「{desc}」({float(pt[0]):.3f}, {float(pt[1]):.3f})"
+                     f" → 边走边看（最多 {wait:.0f}s）"
+                     + (f"（第 {attempt}/{tries} 次微调）" if attempt > 1 else ""))
+            # 整段「切前台 → 开地图 → 点地图」拿住输入锁：多开时别的窗口
+            # 不能在这中间把前台/光标抢走，避免地图开了但点没落到本窗口。
+            with _INPUT_LOCK:
+                if not self.open_map():
+                    self.log(f"「{desc}」：开地图失败（没抢到前台）→ "
+                             "这次不点，避免走偏")
+                    if st is not None:
+                        st.fail("开图失败（没抢到前台）", 开图=False)
+                    return False
+                map_ref = self._last_map_frame
+                self.game.snapshot(f"点击前_{desc}")
+                if not self._click_map_point(pt, map_ref):
+                    self.log(f"点击「{desc}」失败")
+                    self.game.snapshot(f"fail_点击_{desc}")
+                    if st is not None:
+                        st.fail("点击失败", **self.last_click_info)
+                    return False
+                # 点完看画面有没有动：0.6s / 1.2s 都没变化 = 这一下没生效
+                self.game.sleep(0.6)
+                fr1 = self.grab()
+                self.game.sleep(0.6)
+                fr2 = self.grab()
+                d1 = (self.frame_diff(map_ref, fr1)
+                      if map_ref is not None and fr1 is not None else -1.0)
+                d2 = (self.frame_diff(map_ref, fr2)
+                      if map_ref is not None and fr2 is not None else -1.0)
+                moved = "角色应该在走（画面变了）" if d2 >= 0.10 else (
+                    "画面几乎没变 → 这一下可能没生效（点空了/在后台）")
+                self.log(f"[寻路] 点完 0.6s 变化 {d1:.2f} / 1.2s {d2:.2f} → {moved}")
                 if st is not None:
-                    st.ok(到达="锚点命中")
-                return True
+                    st.metric(d06=round(d1, 3), d12=round(d2, 3),
+                              走动=moved,
+                              前台=self.last_click_info.get("前台"),
+                              压着=self.last_click_info.get("压着"),
+                              屏幕=self.last_click_info.get("屏幕"))
+                # 只有拿到“硬证据”（地图还开着 / 提示该位置无法到达）才重试点，
+                # 单纯画面没变可能只是世界没刷新，交给外层重试，避免乱点。
+                bad = False
+                if 0.0 <= d2 < 0.10:
+                    self.game.snapshot(f"fail_没走动_{desc}")
+                    txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
+                    self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                    if st is not None:
+                        st.metric(ocr_像地图=bool(("当前所在" in txt)
+                                                  or ("自动寻路" in txt)),
+                                  ocr=txt[:60])
+                    if "无法到达" in txt:
+                        bad = True
+                        self.log("[寻路][诊断] 游戏提示「该位置无法到达」→ "
+                                 "换附近的地图点重点（不能站在原地打怪）")
+                    elif ("当前所在" in txt) or ("自动寻路" in txt):
+                        bad = True
+                        self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
+                                 "（或者地图没关/没开），换附近点重点")
+                    else:
+                        self.log("[寻路][诊断] OCR 没认到地图界面 → 画面更像游戏世界"
+                                 "（说明点在世界里，角色只是没走到）")
+                if not bad:
+                    self.game.snapshot(f"点击后_{desc}")
+                self.release_focus()
+                self.after_map_click(reference=map_ref)
+            if bad and attempt < tries:
+                self.log(f"「{desc}」这个点走不过去 → 微调重点"
+                         f"（第 {attempt + 1}/{tries} 次）")
+                self.gap("寻路重试点缓冲")
+                continue
+
+            start = self.game.now()
+            if (watch or {}).get("roi"):
+                if self.wait_anchor_still(watch, wait, name):
+                    if st is not None:
+                        st.ok(到达="锚点命中",
+                              第几次=attempt if bad else 1)
+                    return True
+                if st is not None:
+                    st.metric(到达="锚点没命中")
+            if sleep_after:
+                left = wait - (self.game.now() - start)
+                if left > 0:
+                    self.game.sleep(left)
             if st is not None:
-                st.metric(到达="锚点没命中")
-        if sleep_after:
-            left = wait - (self.game.now() - start)
-            if left > 0:
-                self.game.sleep(left)
+                st.ok(到达=("按时长" if not bad else "没走动·已重点"),
+                      第几次=attempt)
+            return True
         if st is not None:
-            st.ok(到达="按时长")
+            st.fail(f"{tries} 次都没走动（位置无法到达）")
         return True
 
     def after_map_click(self, reference=None) -> None:
@@ -3405,6 +3440,7 @@ class DungeonRunner:
         start = self.game.now()
         self._last_fight_started = start
         self._last_fight_limit = seconds
+        self._boss_dead_confirmed = False
         next_s1 = next_s2 = 0.0
         next_potion = next_hp = 0.0
         next_pickup = pickup_every
@@ -3503,6 +3539,7 @@ class DungeonRunner:
                             self.log(f"疲劳差值 {diff} > {delta_kill} → "
                                      "判定 BOSS 已打完")
                             death_reason = "疲劳差值"
+                            self._boss_dead_confirmed = True
                             try:
                                 self.game.snapshot("boss_dead_fatigue")
                             except Exception:
@@ -3925,6 +3962,9 @@ class DungeonRunner:
         """退出副本前的保险：疲劳没涨够就不退，原地挂机到超时再退。"""
         if self._stopping():
             return
+        if getattr(self, "_boss_dead_confirmed", False):
+            self.log("[疲劳] 本轮 BOSS 已由疲劳差值确认打完 → 直接退出，不再拦")
+            return
         entry = getattr(self, "_entry_fatigue", None)
         checked = bool(getattr(self, "_entry_fatigue_checked", False))
         need = self._fatigue_exit_gain()
@@ -4003,6 +4043,7 @@ class DungeonRunner:
 
         for attempt in range(1, attempts + 1):
             if self._stopping():
+                self.log("已请求停止 → 跳过退出副本（下一轮开始时再处理）")
                 return False
             self.log(f"退出副本第 {attempt}/{attempts} 次：点「退出副本」")
             self.game.click_norm(exit_pt)
@@ -4059,6 +4100,7 @@ class DungeonRunner:
         """一轮：按疲劳决定【打怪点挂机】还是【打BOSS副本】。"""
         self._round_no += 1
         self._fail_reason = ""
+        self._boss_dead_confirmed = False
         self._new_trace()
         self.log("=== 开始一轮 ===")
         self.log("[环境] " + self.env_banner())

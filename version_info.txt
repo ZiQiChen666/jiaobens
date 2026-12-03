@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 29, 3, 0),
-    prodvers=(3, 29, 3, 0),
+    filevers=(3, 29, 4, 0),
+    prodvers=(3, 29, 4, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.3（修疲劳 OCR 读不到/多开抢鼠标；BOSS 判死只认疲劳；血量低于阈值才喝药）'),
-        StringStruct('FileVersion', '3.29.3.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.4（「该位置无法到达」自动换点重点，不再原地打怪；疲劳判死确认后直接退出）'),
+        StringStruct('FileVersion', '3.29.4.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.29.3.0')
+        StringStruct('ProductVersion', '3.29.4.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

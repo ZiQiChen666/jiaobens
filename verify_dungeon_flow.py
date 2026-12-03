@@ -284,6 +284,68 @@ check("不再用血量图标判死（日志是打怪到上限）",
 check("每次平A都拾取", game6.pickup_count >= game6.a_count - 1,
       f"a={game6.a_count} pickup={game6.pickup_count}")
 
+# ---- 5b) 地图提示「该位置无法到达」→ 换附近点重点，不站在原地 ----
+
+
+class UnreachableGame(FakeGame):
+    """点地图后画面不动 + OCR 读到「该位置无法到达」（复刻 21:23 现场）。
+
+    只让第 3 次微调点生效（前两次都走不过去）。
+    """
+
+    def __init__(self, ok_index=3, unreachable=True):
+        super().__init__()
+        self.ok_index = int(ok_index)
+        self.unreachable = bool(unreachable)
+        self.click_count = 0
+
+    def click_norm(self, point):
+        pt = tuple(round(float(v), 3) for v in point)
+        # 微调点离 PT_BOSS 不到 0.03 都算“点 BOSS 点”
+        if (abs(pt[0] - PT_BOSS[0]) <= 0.03
+                and abs(pt[1] - PT_BOSS[1]) <= 0.03):
+            self.click_count += 1
+            if self.click_count < self.ok_index:
+                return True          # 点出去了，但角色走不过去
+            self.state["body"] = True
+            return True
+        return super().click_norm(point)
+
+
+_real_full = df.DungeonRunner.ocr_full_text
+
+
+def _fake_full(self, frame=None):
+    return "该位置无法到达 2星痕旧梦 赤砂荒原" if self.game.unreachable else ""
+
+
+df.DungeonRunner.ocr_full_text = _fake_full
+try:
+    p_un = build_profile()
+    p_un["farm"]["travel_wait"] = 1.0
+    g_un = UnreachableGame(ok_index=3)
+    logs_un = []
+    r_un = df.DungeonRunner(g_un, p_un, log=logs_un.append)
+    ok_un = r_un._goto(PT_BOSS, 1.0, "BOSS 点")
+    check("地图提示「该位置无法到达」→ 自动换附近点重点（点到第 3 次才走）",
+          ok_un is True and g_un.click_count == 3, str(g_un.click_count))
+    check("日志写清「该位置无法到达 → 换附近点重点」",
+          any("无法到达" in l for l in logs_un),
+          str([l for l in logs_un if "无法到达" in l][:2]))
+    check("重点时会打微调日志",
+          any("微调重点" in l for l in logs_un),
+          str([l for l in logs_un if "微调" in l][:2]))
+
+    # 只是画面没变（OCR 没认出无法到达）→ 不原地乱点，交给外层重试
+    g_un2 = UnreachableGame(ok_index=99, unreachable=False)
+    logs_un2 = []
+    r_un2 = df.DungeonRunner(g_un2, p_un, log=logs_un2.append)
+    r_un2._goto(PT_BOSS, 1.0, "BOSS 点")
+    check("只是画面没变（无硬证据）→ 不重试点，直接返回",
+          g_un2.click_count == 1, str(g_un2.click_count))
+finally:
+    df.DungeonRunner.ocr_full_text = _real_full
+
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()
 p7["farm"]["boss_hp"] = {"roi": None, "min_fill": 0.15, "miss": 3}
@@ -1100,6 +1162,31 @@ r_exit._entry_fatigue_checked = False
 r_exit._wait_for_fatigue_before_exit()
 check("不是自动进本（没有基线）→ 不拦退出",
       len(_waits) == 3, str(logs_exit[-2:]))
+
+# 疲劳差值已确认打完 → 退出前不再拦（不用再原地挂机）
+r_exit._entry_fatigue = -500
+r_exit._boss_dead_confirmed = True
+r_exit.fatigue_value = lambda: -470      # 只涨 30，正常应该被拦
+_waits_before = len(_waits)
+r_exit._wait_for_fatigue_before_exit()
+check("疲劳差值已确认打完 → 退出前不再拦（直接退）",
+      len(_waits) == _waits_before
+      and any("已由疲劳差值确认打完" in l for l in logs_exit),
+      str(logs_exit[-2:]))
+r_exit._boss_dead_confirmed = False
+
+# 点“退出副本”时已经请求停止 → 不再刷“退出失败”
+p_stop = build_profile()
+g_stop = FakeGame()
+logs_stop = []
+r_stop = df.DungeonRunner(g_stop, p_stop, log=logs_stop.append)
+r_stop.stopped = True
+_stop_ok = r_stop.exit_dungeon()
+check("已请求停止时退出 → 返回 False 且不刷“退出失败”",
+      _stop_ok is False
+      and any("已请求停止" in l for l in logs_stop)
+      and not any("退出失败" in l for l in logs_stop),
+      str(logs_stop[-2:]))
 
 # ---- hp_now：现拍 + OCR 串行 ----------------------------------------
 g_fresh = FakeGame()
