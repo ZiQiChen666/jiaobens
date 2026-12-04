@@ -312,14 +312,15 @@ class UnreachableGame(FakeGame):
         return super().click_norm(point)
 
 
-_real_full = df.DungeonRunner.ocr_full_text
+# 诊断现在走 ocr_map_text（只读地图面板区域，不再整屏）
+_real_full = df.DungeonRunner.ocr_map_text
 
 
 def _fake_full(self, frame=None):
     return "该位置无法到达 2星痕旧梦 赤砂荒原" if self.game.unreachable else ""
 
 
-df.DungeonRunner.ocr_full_text = _fake_full
+df.DungeonRunner.ocr_map_text = _fake_full
 try:
     p_un = build_profile()
     p_un["farm"]["travel_wait"] = 1.0
@@ -344,7 +345,78 @@ try:
     check("只是画面没变（无硬证据）→ 不重试点，直接返回",
           g_un2.click_count == 1, str(g_un2.click_count))
 finally:
-    df.DungeonRunner.ocr_full_text = _real_full
+    df.DungeonRunner.ocr_map_text = _real_full
+
+# ---- 5g) OCR 只读框选区域，不整屏（省 CPU/内存）--------------------
+def _ocr_probe(profile):
+    """跑一次 ocr_map_text，返回实际传给 OCR 的像素 rect。"""
+    got = {}
+
+    def _fake_ocr(data, w, h, rect):
+        got["rect"] = tuple(int(v) for v in rect)
+        got["size"] = (int(w), int(h))
+        return "当前位置 传送门"
+
+    _orig = df.app.ocr_text_from_bgra
+    df.app.ocr_text_from_bgra = _fake_ocr
+    try:
+        g = FakeGame()
+        r = df.DungeonRunner(g, profile, log=lambda _s: None)
+        r.ocr_map_text()
+    finally:
+        df.app.ocr_text_from_bgra = _orig
+    return got
+
+
+_p_roi = build_profile()
+_p_roi["enter"]["dungeon_pt"] = list(PT_DUNGEON)
+_p_roi["farm"]["boss_pt"] = list(PT_BOSS)
+_probe = _ocr_probe(_p_roi)
+_rect = _probe.get("rect")
+_size = _probe.get("size") or (W, H)
+_full_area = _size[0] * _size[1]
+_roi_area = (_rect[2] * _rect[3]) if _rect else 0
+check("地图 OCR 只读面板区域（不再整屏）",
+      bool(_rect) and _roi_area < _full_area,
+      f"rect={_rect} size={_size}")
+check(f"地图 OCR 区域面积 < 50% 屏（实测 {_roi_area / _full_area * 100:.0f}%）",
+      bool(_rect) and _roi_area < _full_area * 0.5,
+      f"{_roi_area / _full_area * 100:.0f}%")
+check("地图面板区域覆盖「当前位置/传送门」那一片（x 0.4~0.8 / y 0.1~0.5）",
+      bool(_rect) and _rect[0] <= _size[0] * 0.45
+      and _rect[0] + _rect[2] >= _size[0] * 0.75
+      and _rect[1] <= _size[1] * 0.15
+      and _rect[1] + _rect[3] >= _size[1] * 0.45,
+      f"rect={_rect}")
+
+# 设置菜单兜底也不能整屏：只读疲劳/弹窗/血量这些已框选区域
+_p_cfg = build_profile()
+_p_cfg["fatigue"] = {"enabled": True, "pt": [0.1, 0.9],
+                     "roi": [0.876281, 0.927083, 0.116398, 0.058594]}
+_p_cfg["enter"]["dialog"] = {"roi": ROI_ENTER}
+_p_cfg["exit"]["dialog"] = {"roi": ROI_EXIT}
+_p_cfg["farm"]["hp_roi"] = [0.02, 0.02, 0.10, 0.04]
+_rects_seen = []
+
+
+def _fake_ocr2(data, w, h, rect):
+    _rects_seen.append(tuple(int(v) for v in rect))
+    return "设置"
+
+
+_orig2 = df.app.ocr_text_from_bgra
+df.app.ocr_text_from_bgra = _fake_ocr2
+try:
+    _g2 = FakeGame()
+    _g2.client_size = (W, H)
+    _r2 = df.DungeonRunner(_g2, _p_cfg, log=lambda _s: None)
+    _r2.settings_text_evidence()
+finally:
+    df.app.ocr_text_from_bgra = _orig2
+_big = [r for r in _rects_seen if r[2] >= W and r[3] >= H]
+check("设置菜单兜底也不整屏 OCR（只读已框选区域）",
+      bool(_rects_seen) and not _big,
+      f"rects={_rects_seen}")
 
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()

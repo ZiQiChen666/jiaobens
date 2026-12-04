@@ -1367,6 +1367,7 @@ class DungeonRunner:
         self._entry_fatigue = None
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
         self._fatigue_fail = 0                # 连续多少次没读到疲劳
+        self._last_ocr_area = ("", None)      # 上一次 OCR 读的是哪块区域
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
@@ -1538,16 +1539,35 @@ class DungeonRunner:
         if fr is None:
             return ""
         w, h, data = fr
+        # 只读「已经框选好的区域」，不再整屏 OCR：
+        #   · 疲劳区域（设置菜单开着时它会被菜单文字盖住）
+        #   · 进本弹窗 / 退出弹窗 的 ROI
+        #   · 玩家血量区域
+        # 这些都读不到才退回整屏（保底，保证“有没有设置菜单”这个判断不丢）。
+        norms = []
+        rois = [self.fatigue_roi(),
+                (self.p.get("enter") or {}).get("dialog"),
+                (self.p.get("exit") or {}).get("dialog"),
+                self._farm().get("dialog"),
+                None]
+        for item in rois:
+            if isinstance(item, dict):
+                item = item.get("roi")
+            if item:
+                norms.append(item)
+        hp_roi = self._farm().get("hp_roi")
+        if hp_roi:
+            norms.append(hp_roi)
         rects = []
-        roi = self.fatigue_roi()
-        if roi:
+        for norm in norms:
             try:
                 rects.append(app.roi_from_norm(
-                    tuple(float(v) for v in roi), w, h))
+                    tuple(float(v) for v in norm), w, h))
             except Exception:
-                pass
-        # 菜单可能整屏盖住：疲劳区域认不出时再全屏认一次
-        rects.append((0, 0, w, h))
+                continue
+        # 保底：以上都推不出来（也没框过）才整屏
+        if not rects:
+            rects.append((0, 0, w, h))
         for rect in rects:
             try:
                 if not _OCR_LOCK.acquire(timeout=2.0):
@@ -2067,6 +2087,107 @@ class DungeonRunner:
 
     # -- 动作 --
     # -- 动作 --
+    # 地图面板里一定有的栏目名（判断“这是不是地图”用）
+    MAP_PANEL_TEXTS = ("当前位置", "当前所在", "自动寻路", "传送门", "危险区域")
+
+    def map_ocr_roi(self):
+        """「地图面板」在客户区里的归一化区域 (x, y, w, h)；推不出来返回 None。
+
+        优先用配置 detect.map_ocr_roi（想省事/更准可以在界面里框一次）；
+        否则用**已有标定**自动推：
+          · 取「副本入口 / 打怪点 / BOSS 点」这几个地图点，它们在面板里；
+          · 面板比这几个点大一圈，所以左右各扩 25%、上下各扩 55%/35%；
+          · 最后限制在屏幕内，并保证不小于 0.15 x 0.10。
+        这样不用新框任何东西，就能把整屏 OCR 缩到一块区域。
+        """
+        det = self.p.get("detect") or {}
+        roi = det.get("map_ocr_roi")
+        if isinstance(roi, (list, tuple)) and len(roi) == 4:
+            try:
+                x, y, rw, rh = (float(v) for v in roi)
+                if rw >= 0.05 and rh >= 0.04:
+                    return (max(0.0, x), max(0.0, y),
+                            min(1.0 - max(0.0, x), rw),
+                            min(1.0 - max(0.0, y), rh))
+            except (TypeError, ValueError):
+                pass
+        pts = []
+        for group, key in (("enter", "dungeon_pt"), ("farm", "farm_pt"),
+                           ("farm", "boss_pt")):
+            pt = (self.p.get(group) or {}).get(key)
+            try:
+                if pt and len(pt) >= 2:
+                    pts.append((float(pt[0]), float(pt[1])))
+            except (TypeError, ValueError):
+                pass
+        if not pts:
+            return None
+        xs = [p0[0] for p0 in pts]
+        ys = [p0[1] for p0 in pts]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        # 面板比点位大一圈（边距按实测日志调的：
+        # 地图面板文字大约在 x 0.47~0.75 / y 0.16~0.47，点位在面板中间偏下）
+        left = max(0.0, x0 - 0.15)
+        right = min(1.0, x1 + 0.22)
+        top = max(0.0, y0 - 0.28)
+        bottom = min(1.0, y1 + 0.12)
+        w = max(0.15, right - left)
+        h = max(0.10, bottom - top)
+        # 面积最多占 40% 屏：万一标定点很分散，也别退化成“几乎整屏”
+        if w * h > 0.40:
+            scale = (0.40 / (w * h)) ** 0.5
+            cx, cy = left + w / 2.0, top + h / 2.0
+            w *= scale
+            h *= scale
+            left = max(0.0, min(1.0 - w, cx - w / 2.0))
+            top = max(0.0, min(1.0 - h, cy - h / 2.0))
+        if left + w > 1.0:
+            left = max(0.0, 1.0 - w)
+        if top + h > 1.0:
+            top = max(0.0, 1.0 - h)
+        return (left, top, w, h)
+
+    def ocr_region_text(self, roi_norm, frame=None) -> str:
+        """只 OCR 一块归一化区域（拿不到区域/失败返回 ""）。"""
+        if not roi_norm:
+            return ""
+        fr = self.grab() if frame is None else frame
+        if fr is None:
+            return ""
+        w, h, data = fr
+        try:
+            rect = app.roi_from_norm(tuple(float(v) for v in roi_norm), w, h)
+        except Exception:
+            return ""
+        if rect[2] < 8 or rect[3] < 8:
+            return ""
+        try:
+            if not _OCR_LOCK.acquire(timeout=4.0):
+                return ""
+            try:
+                return (app.ocr_text_from_bgra(data, w, h, rect) or "").strip()
+            finally:
+                _OCR_LOCK.release()
+        except Exception:
+            return ""
+
+    def ocr_map_text(self, frame=None) -> str:
+        """OCR「地图面板」那一块（不再整屏）。
+
+        整屏 OCR 要缩放到 1280 宽跑 ONNX，4 开时很吃 CPU/内存；
+        地图面板只占屏幕一部分，点位/说明都在里面。
+        连面板区域都推不出来时，才退回整屏（保底，不改变功能）。
+        """
+        roi = self.map_ocr_roi()
+        if roi:
+            # 推得出面板区域就只用它：读不到字也返回 ""，
+            # 不再退回整屏（退回整屏等于优化白做，而且照样读不到）。
+            self._last_ocr_area = ("地图区域", roi)
+            return self.ocr_region_text(roi, frame)
+        self._last_ocr_area = ("整屏（没推不出发地图区域）", None)
+        return self.ocr_full_text(frame)
+
     def ocr_full_text(self, frame=None) -> str:
         """整屏 OCR（**只用于排查问题**，不参与任何判定）。"""
         fr = self.grab() if frame is None else frame
@@ -2478,13 +2599,18 @@ class DungeonRunner:
                 bad = False
                 if 0.0 <= d2 < 0.10:
                     self.game.snapshot(f"fail_没走动_{desc}")
-                    txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
-                    self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                    # 只读「地图面板」那块，不整屏 OCR（省 CPU/内存）
+                    txt = self.ocr_map_text(fr2).strip().replace(chr(10), " ")
+                    _area, _roi = getattr(self, "_last_ocr_area", ("?", None))
+                    _which = (_area if not _roi else
+                              f"地图区域 {_roi[0]:.2f},{_roi[1]:.2f} "
+                              f"{_roi[2]:.2f}x{_roi[3]:.2f}")
+                    self.log(f"[寻路][诊断] OCR（{_which}）："
+                             f"{txt[:90] or '（没读到字）'}")
                     # 关键字：游戏实际 OCR 出来的是「当前位置」，旧代码只认
                     # 「当前所在」→ 地图开着也判不出来。这里补齐，但只放
                     # 地图面板独有的字（「任务目标/地图」世界画面里也有，不能放）。
-                    looks_map = any(k in txt for k in (
-                        "当前位置", "当前所在", "自动寻路", "传送门", "危险区域"))
+                    looks_map = any(k in txt for k in self.MAP_PANEL_TEXTS)
                     if st is not None:
                         st.metric(ocr_像地图=looks_map, ocr=txt[:60])
                     if "无法到达" in txt:
