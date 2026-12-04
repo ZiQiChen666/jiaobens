@@ -284,68 +284,37 @@ check("不再用血量图标判死（日志是打怪到上限）",
 check("每次平A都拾取", game6.pickup_count >= game6.a_count - 1,
       f"a={game6.a_count} pickup={game6.pickup_count}")
 
-# ---- 5b) 地图提示「该位置无法到达」→ 换附近点重点，不站在原地 ----
-
-
+# ---- 5b) 点完没走动 → 只记日志，不额外乱点（3.29.4 的行为）----
 class UnreachableGame(FakeGame):
-    """点地图后画面不动 + OCR 读到「该位置无法到达」（复刻 21:23 现场）。
-
-    只让第 3 次微调点生效（前两次都走不过去）。
-    """
-
-    def __init__(self, ok_index=3, unreachable=True):
+    def __init__(self):
         super().__init__()
-        self.ok_index = int(ok_index)
-        self.unreachable = bool(unreachable)
         self.click_count = 0
 
     def click_norm(self, point):
         pt = tuple(round(float(v), 3) for v in point)
-        # 微调点离 PT_BOSS 不到 0.03 都算“点 BOSS 点”
         if (abs(pt[0] - PT_BOSS[0]) <= 0.03
                 and abs(pt[1] - PT_BOSS[1]) <= 0.03):
             self.click_count += 1
-            if self.click_count < self.ok_index:
-                return True          # 点出去了，但角色走不过去
-            self.state["body"] = True
-            return True
         return super().click_norm(point)
 
 
 _real_full = df.DungeonRunner.ocr_map_text
-
-
-def _fake_full(self, frame=None):
-    return "该位置无法到达 2星痕旧梦 赤砂荒原" if self.game.unreachable else ""
-
-
-# 这个用例只测「点击后诊断」：开图直接放行，别让开图确认干扰
+df.DungeonRunner.ocr_map_text = lambda self, frame=None: "该位置无法到达 2星痕"
 _orig_open_map = df.DungeonRunner.open_map
 df.DungeonRunner.open_map = lambda self: True
-df.DungeonRunner.ocr_map_text = _fake_full
 try:
     p_un = build_profile()
     p_un["farm"]["travel_wait"] = 1.0
-    g_un = UnreachableGame(ok_index=3)
+    g_un = UnreachableGame()
     logs_un = []
     r_un = df.DungeonRunner(g_un, p_un, log=logs_un.append)
     ok_un = r_un._goto(PT_BOSS, 1.0, "BOSS 点")
-    check("地图提示「该位置无法到达」→ 自动换附近点重点（点到第 3 次才走）",
-          ok_un is True and g_un.click_count == 3, str(g_un.click_count))
-    check("日志写清「该位置无法到达 → 换附近点重点」",
-          any("无法到达" in l for l in logs_un),
+    check("点完没走动 → 只点 1 次（不像 3.29.7 那样多走 3 遍）",
+          ok_un is True and g_un.click_count == 1, str(g_un.click_count))
+    check("日志写清「无法到达」并交给外层重试",
+          any("无法到达" in l for l in logs_un)
+          and any("交给外层重试" in l for l in logs_un),
           str([l for l in logs_un if "无法到达" in l][:2]))
-    check("重点时会打微调日志",
-          any("微调重点" in l for l in logs_un),
-          str([l for l in logs_un if "微调" in l][:2]))
-
-    # 只是画面没变（OCR 没认出无法到达）→ 不原地乱点，交给外层重试
-    g_un2 = UnreachableGame(ok_index=99, unreachable=False)
-    logs_un2 = []
-    r_un2 = df.DungeonRunner(g_un2, p_un, log=logs_un2.append)
-    r_un2._goto(PT_BOSS, 1.0, "BOSS 点")
-    check("只是画面没变（无硬证据）→ 不重试点，直接返回",
-          g_un2.click_count == 1, str(g_un2.click_count))
 finally:
     df.DungeonRunner.ocr_map_text = _real_full
     df.DungeonRunner.open_map = _orig_open_map
@@ -483,13 +452,12 @@ r_ff2.combat(25.0, desc="打怪点挂机", action="farm")
 check("只连续失败 2 次 → 不切分支（还继续挂机）",
       r_ff2._switch_to is None, repr(r_ff2._switch_to))
 
-# ---- 5f) 开图确认：不能把世界画面当成地图（这是“点到地图外面”的根因）----
+# ---- 5f) 开图：确认只是记日志，绝不能因为 OCR 认不出就中止流程 ----
 class _MapGame(FakeGame):
-    """按 M 会开关地图；ocr_map_text 按「地图是否真的开着」返回不同文字。"""
-
-    def __init__(self, open_at_start=False):
+    def __init__(self, open_at_start=False, show_taskbar=True):
         super().__init__()
         self.map_open = bool(open_at_start)
+        self.show_taskbar = bool(show_taskbar)
         self.m_taps = 0
 
     def tap(self, name):
@@ -502,7 +470,7 @@ class _MapGame(FakeGame):
 def _map_text_of(self, frame=None):
     g = self.game
     if getattr(g, "map_open", False):
-        return "地图 说明 当前位置 传送门 危险区域"      # 真·地图面板
+        return "地图 说明 当前位置 传送门 危险区域"
     if getattr(g, "show_taskbar", True):
         return "说明 当前位置 冰川里的另一副模样 传送门 危险区域 任务目标"
     return ""
@@ -513,51 +481,52 @@ _orig_ensure_fg = df.DungeonRunner._ensure_foreground_strict
 df.DungeonRunner.ocr_map_text = _map_text_of
 df.DungeonRunner._ensure_foreground_strict = lambda self: True
 try:
-    # ① 地图本来就开着 → 一次 M 都不按（按了会关掉，接着点就点到世界里）
-    g_mo = _MapGame(open_at_start=True)
-    r_mo = df.DungeonRunner(g_mo, build_profile(), log=lambda _s: None)
-    _ok_mo = r_mo.open_map()
-    check("地图本来就开着 → 一次 M 都不按（避免把地图关掉）",
-          _ok_mo is True and g_mo.m_taps == 0 and g_mo.map_open is True,
-          f"m_taps={g_mo.m_taps} open={g_mo.map_open}")
-
-    # ② 地图没开 → 按 1 次 M 打开并确认
+    # ① 地图没开 → 按 1 次 M，开图成功返回 True
     g_mc = _MapGame(open_at_start=False)
     r_mc = df.DungeonRunner(g_mc, build_profile(), log=lambda _s: None)
     _ok_mc = r_mc.open_map()
-    check("地图没开着 → 按 1 次 M 打开并确认",
-          _ok_mc is True and g_mc.m_taps == 1 and r_mc._map_confirmed is True,
-          f"m_taps={g_mc.m_taps} confirmed={r_mc._map_confirmed}")
+    check("地图没开着 → 按 1 次 M 就打开（3.29.4 行为）",
+          _ok_mc is True and g_mc.m_taps == 1 and g_mc.map_open is True,
+          f"ok={_ok_mc} m_taps={g_mc.m_taps} open={g_mc.map_open}")
 
-    # ③ 只有任务栏的「当前位置/传送门」（没有「地图」标题）→ 不算地图开着
-    g_tk = _MapGame(open_at_start=False)
-    r_tk = df.DungeonRunner(g_tk, build_profile(), log=lambda _s: None)
-    _tk = r_tk._map_looks_open()
-    check("只有任务栏的「当前位置/传送门」→ 不算地图开着",
-          _tk is False, repr(_tk))
+    # ② 地图本来就开着 → 仍然按 M（不冒“误判后完全不开图”的风险）
+    g_mo = _MapGame(open_at_start=True)
+    r_mo = df.DungeonRunner(g_mo, build_profile(), log=lambda _s: None)
+    _ok_mo = r_mo.open_map()
+    check("地图本来开着 → 照常按 M（不做“跳过按M”的高风险判断）",
+          _ok_mo is True and g_mo.m_taps >= 1, f"m_taps={g_mo.m_taps}")
 
-    # ④ 按 M 完全没反应（M 被吃掉）→ 再补按一次，仍然不行就不点地图点
+    # ③ M 被吃掉（按了地图没开）→ 仍然返回 True（流程继续，靠点击/外层重试）
     class _DeadKeyGame(_MapGame):
         def tap(self, name):
             if str(name) == "m":
                 self.m_taps += 1
-                return True          # 按了但游戏不理
+                return True
             return super().tap(name)
 
     g_dk = _DeadKeyGame(open_at_start=False)
-    r_dk = df.DungeonRunner(g_dk, build_profile(), log=lambda _s: None)
+    logs_dk = []
+    r_dk = df.DungeonRunner(g_dk, build_profile(), log=logs_dk.append)
     _ok_dk = r_dk.open_map()
-    check("M 被吃掉（按了地图没开）→ 补按一次，仍不行就不点地图点",
-          _ok_dk is False and g_dk.m_taps == 2,
+    check("M 被吃掉也返回 True（不中止寻路/进本），并补按一次",
+          _ok_dk is True and g_dk.m_taps == 2,
           f"ok={_ok_dk} m_taps={g_dk.m_taps}")
+    check("M 被吃掉时日志说明「补按一次」",
+          any("补按一次" in l for l in logs_dk),
+          str([l for l in logs_dk if "补按" in l][:2]))
 
-    # ⑤ 截图/OCR 一个字都读不到 → 无法判断，保持原行为（不拦）
-    g_none = _MapGame(open_at_start=False)
-    g_none.show_taskbar = False
+    # ④ OCR 一个字都读不到 → 也不中止
+    g_none = _MapGame(open_at_start=False, show_taskbar=False)
     r_none = df.DungeonRunner(g_none, build_profile(), log=lambda _s: None)
     _ok_none = r_none.open_map()
-    check("OCR 读不到字（无法判断）→ 不拦，照常继续",
+    check("OCR 读不到字 → 照常返回 True（不中止）",
           _ok_none is True, repr(_ok_none))
+
+    # ⑤ 只有任务栏的「当前位置/传送门」→ 不算地图面板（判断本身要准）
+    g_tk = _MapGame(open_at_start=False)
+    r_tk = df.DungeonRunner(g_tk, build_profile(), log=lambda _s: None)
+    check("只有任务栏的「当前位置/传送门」→ 不算地图面板",
+          r_tk._map_looks_open() is False, repr(r_tk._map_looks_open()))
 finally:
     df.DungeonRunner.ocr_map_text = _orig_map_text
     df.DungeonRunner._ensure_foreground_strict = _orig_ensure_fg

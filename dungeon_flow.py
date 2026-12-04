@@ -811,15 +811,11 @@ class WinGame:
             stamp = datetime.datetime.now().strftime("%H%M%S")
             safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag)[:40]
             # 多开时 runs/ 是共用的：文件名带窗口句柄，避免几个窗口的截图混在一起。
-            # 成功路径的截图（点击前/点击后）压成 JPEG 一半体积；失败截图保留 PNG
-            # 方便看细节。原来的 PNG 每张 ~1.2MB，4 开跑一晚能写出好几个 G。
+            # 统一存 PNG（runs/ 只保留 30 张，占用可控），不再用 JPEG：
+            # 这些截图有时会被人拿去做 OCR/标定参考，压缩会掉识别率。
             path_base = os.path.join(
                 self.snapshot_dir, f"{stamp}_{int(self.hwnd):X}_{safe}")
-            keep_png = (not safe.startswith("点击"))
-            if keep_png:
-                img.save(path_base + ".png")
-            else:
-                img.save(path_base + ".jpg", quality=70, optimize=False)
+            img.save(path_base + ".png")
             self._snapshot_count += 1
             # 每次都清一下：多开时每个线程各算各的，只靠 %20 会越攒越多
             _prune_snapshots(self.snapshot_dir)
@@ -2246,14 +2242,10 @@ class DungeonRunner:
         with _INPUT_LOCK:
             # 先看地图是不是**本来就开着**（上一轮没关、或者玩家手动开着）。
             # 开着还按 M = 把地图关掉，接着点地图点就点在世界里 → 角色不走。
+            # 注意：这里**不再**因为“OCR 看起来地图开着”就跳过按 M。
+            # 3.29.6 那样做过，结果把世界画面的任务追踪栏误判成地图，
+            # 连 M 都不按 → 点击全落在世界里，寻路/进本整体失效。
             pre = self._map_looks_open()
-            if not self._map_assumed_open and pre is True:
-                self.log(f"地图本来就是开着的（没按「{key}」）→ 直接点地图点")
-                self._map_assumed_open = True
-                self._last_map_frame = self.grab()
-                if st is not None:
-                    st.ok(已开过=True, 按M=False, 原因="本来开着")
-                return True
             if self._map_assumed_open:
                 self.log("上次按「" + key + "」后还没点成功 → 地图应该还开着，"
                          "这次不再按（再按一次会关掉，接着点就会走偏）")
@@ -2301,15 +2293,13 @@ class DungeonRunner:
             # 世界画面里 —— 看到的就是“点到地图外面去了”。
             confirmed = self._map_looks_open()
             if confirmed is None:
-                # 读不到字（截图失败/OCR 未起）→ 无法判断，保持原行为
-                hint += " / OCR 没读到文字，跳过确认"
-                self._map_confirmed = True
+                # 读不到字（截图失败/OCR 未起）→ 无法判断，按原行为继续
+                hint += " / OCR 没读到文字（无法确认，按原行为继续）"
             elif confirmed:
                 hint += " / OCR 确认地图已开"
-                self._map_confirmed = True
             else:
-                # 明确读到“世界画面” → M 被吃掉了，再按一次
-                self.log("按 M 后 OCR 读到的是世界画面（M 可能被吃掉了）→ 再按一次")
+                # 明确读到“世界画面” → M 可能被吃掉了，补按一次（只是尝试）
+                self.log("按 M 后 OCR 读到的是世界画面（M 可能被吃掉了）→ 补按一次")
                 self.game.sleep(0.4)
                 self.game.tap(key)
                 self.game.sleep(0.8)
@@ -2317,27 +2307,19 @@ class DungeonRunner:
                 if st is not None:
                     st.metric(第二次按M=True, 确认地图=confirmed)
                 if confirmed:
-                    self.log("再按一次后确认地图已开")
-                    hint += " / 第二次按 M 确认地图已开"
-                    self._map_confirmed = True
+                    hint += " / 补按一次后确认地图已开"
                 elif confirmed is None:
-                    self._map_confirmed = True
+                    hint += " / 补按后仍读不到文字（无法确认，按原行为继续）"
                 else:
-                    hint += " / 两次都没确认到地图（这次不点地图点，免得点到世界里）"
-                    self._map_confirmed = False
+                    hint += " / 补按后仍没认出地图（可能是识别不准，继续按原流程走）"
+            # 只记录，不阻断：3.29.4 能正常寻路，就是因为这里不会 return False
+            self._map_confirmed = True
             self.log(f"[开图] 按M后画面变化 {diff:.2f}（{hint}）；"
                      f"之后 0.25s 又变化 {still:.3f}")
             self._last_map_frame = after2
             if st is not None:
-                (st.ok if self._map_confirmed else st.fail)(
-                    diff=round(diff, 3), still=round(still, 3), hint=hint,
-                    按M=True, 确认地图=self._map_confirmed)
-            if self._map_confirmed is False:
-                self._map_assumed_open = False
-                self._last_map_frame = None
-                self.log("两次按 M 都没能打开地图 → 这一次不点地图点位"
-                         "（避免点到地图外面/世界里）")
-                return False
+                st.ok(diff=round(diff, 3), still=round(still, 3), hint=hint,
+                      按M=True, 确认地图=self._map_confirmed)
             return True
 
     def recover_ui(self, reason: str = "") -> None:
@@ -2654,11 +2636,11 @@ class DungeonRunner:
                     self.game.snapshot(f"点击后_{desc}")
                 self.release_focus()
                 self.after_map_click(reference=map_ref)
-            if bad and attempt < tries:
-                self.log(f"「{desc}」这个点走不过去 → 微调重点"
-                         f"（第 {attempt + 1}/{tries} 次）")
-                self.gap("寻路重试点缓冲")
-                continue
+            if bad:
+                # 只记日志：3.29.4 是点一次就走，多点几次会把角色安排走多遍。
+                # 真正的重试交给外层（goto_boss_point / enter_dungeon 自己会重试）。
+                self.log(f"「{desc}」这个点好像走不过去（地图还开着/提示无法到达）"
+                         "→ 交给外层重试，这里不再重复点")
 
             start = self.game.now()
             if (watch or {}).get("roi"):
