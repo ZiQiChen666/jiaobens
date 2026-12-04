@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 29, 8, 0),
-    prodvers=(3, 29, 8, 0),
+    filevers=(3, 29, 9, 0),
+    prodvers=(3, 29, 9, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -13,12 +13,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('080404B0', [
         StringStruct('CompanyName', 'CreatureCurios'),
-        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.8（撤回 3.29.6/3.29.7 的拦截式改动，恢复寻路/点副本入口/点「进入游戏」）'),
-        StringStruct('FileVersion', '3.29.8.0'),
+        StringStruct('FileDescription', 'CreatureCurios 后台按键器 v3.29.9（开图只按一次 M，不再补按把地图关掉；地图判定关键字收紧——修寻路失败）'),
+        StringStruct('FileVersion', '3.29.9.0'),
         StringStruct('InternalName', 'CreatureCuriosKeyer'),
         StringStruct('OriginalFilename', 'CreatureCuriosKeyer.exe'),
         StringStruct('ProductName', 'CreatureCurios 后台按键器'),
-        StringStruct('ProductVersion', '3.29.8.0')
+        StringStruct('ProductVersion', '3.29.9.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

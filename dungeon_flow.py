@@ -2090,10 +2090,10 @@ class DungeonRunner:
 
     # -- 动作 --
     # -- 动作 --
-    # 地图界面 OCR 里会出现的字（旧代码只认「当前所在」，但实际 OCR 读到的是
-    # 「当前位置」，所以 23:10 那次地图明明还开着却判定成“像游戏世界”）
-    MAP_TEXT_KEYS = ("当前位置", "当前所在", "自动寻路", "传送门", "危险区域",
-                     "任务目标", "地图", "说明", "杂货铺")
+    # 只有「地图面板」才有的字。
+    # ⚠ 不能放「任务目标 / 地图 / 杂货铺」这些：世界画面的任务追踪栏、
+    #   顶部 UI 上也有，会把世界画面误判成“地图还开着”。
+    MAP_TEXT_KEYS = ("当前位置", "当前所在", "自动寻路", "传送门", "危险区域")
 
     def text_looks_like_map(self, text) -> bool:
         """整屏 OCR 文本像不像「地图界面还开着」。"""
@@ -2200,8 +2200,7 @@ class DungeonRunner:
         except Exception:
             return True
 
-    # 只有「地图面板」才有的字（世界画面的任务追踪栏里也可能有
-    # 「当前位置」「传送门」，所以不能只靠它们判断）
+    # 「地图」标题 + 这几个栏目名，才算地图面板（比 MAP_TEXT_KEYS 更严）
     MAP_PANEL_KEYS = ("说明", "危险区域", "自动寻路")
 
     def _map_looks_open(self) -> Optional[bool]:
@@ -2225,14 +2224,17 @@ class DungeonRunner:
         return any(k in txt for k in self.MAP_PANEL_KEYS)
 
     def open_map(self) -> bool:
-        """开地图（3.25.17 的做法：抢前台 → 按 M → 等一下 → 返回）。
+        """开地图（回到 3.25.17 / 3.29.4 的做法：抢前台 → 按 M 一次 → 返回）。
 
-        和 3.25.17 唯一的区别是「不重复按 M」：
+        规则很简单，也很重要：
           · `_map_assumed_open` = 上次按了 M、但还没成功点到地图点
-            （地图很可能还开着）→ 这次不再按 M（再按一次会关掉，
-            接着点就会点到世界里，角色就走偏）；
-          · 只有点击真的发出去了（_click_map_point 成功）才清成 False。
-        没抢到前台时按 M 大概率被游戏丢掉 → 返回 False，调用方**不要点**。
+            → 这次**不再按 M**（再按一次会把地图关掉）；
+          · 只有点击真的发出去了才清成 False。
+          · 没抢到前台时按 M 大概率被游戏丢掉 → 返回 False，调用方不要点。
+
+        ⚠ 这里**只按一次 M**，绝不做“OCR 没认出地图就补按一次”这种事：
+          第 2 次按 M 会把刚打开的地图关掉，接着点地图点就全落在世界里，
+          表现就是“寻路失败 / 点到地图外面”（3.29.6~3.29.8 的坑）。
 
         多开时整段拿住 _INPUT_LOCK，免得别的窗口在中间把前台抢走。
         """
@@ -2240,12 +2242,6 @@ class DungeonRunner:
         st = self.trace.start("开图", 开图键=key,
                              已开过=bool(self._map_assumed_open))             if self.trace is not None else None
         with _INPUT_LOCK:
-            # 先看地图是不是**本来就开着**（上一轮没关、或者玩家手动开着）。
-            # 开着还按 M = 把地图关掉，接着点地图点就点在世界里 → 角色不走。
-            # 注意：这里**不再**因为“OCR 看起来地图开着”就跳过按 M。
-            # 3.29.6 那样做过，结果把世界画面的任务追踪栏误判成地图，
-            # 连 M 都不按 → 点击全落在世界里，寻路/进本整体失效。
-            pre = self._map_looks_open()
             if self._map_assumed_open:
                 self.log("上次按「" + key + "」后还没点成功 → 地图应该还开着，"
                          "这次不再按（再按一次会关掉，接着点就会走偏）")
@@ -2261,14 +2257,8 @@ class DungeonRunner:
                 if st is not None:
                     st.fail("没抢到前台", 前台=False, 现在前台=now_fg)
                 return False
-            # 按 M 之前记一下「地图是不是已经开着」。如果已经开着，按 M 会把它
-            # **关掉**（日志里就是这个：按M后只变了 0.07，接着点地图点全落在
-            # 世界里 → 看起来就是“点到地图外面去了”）。
-            was_open = bool(pre)
             self.log(f"按「{key}」开地图"
-                     f"（窗口 {getattr(self.game, 'client_size', '?')}）"
-                     + ("　⚠ 按之前地图看起来已经开着，这一下可能会关掉它"
-                        if was_open else ""))
+                     f"（窗口 {getattr(self.game, 'client_size', '?')}）")
             before = self.grab()
             self.game.tap(key)          # 抢到前台就立刻按，别拖
             self._map_assumed_open = True
@@ -2288,38 +2278,14 @@ class DungeonRunner:
                 hint = "画面几乎没变（M 可能被吃掉了）"
             else:
                 hint = "分不清（可能开了也可能只是世界在动）"
-            # 关键：确认地图**真的开着**才让外点地图点；没确认就再按一次 M。
-            # 日志里 01:27 那次就是 M 被吃掉（只变 0.07），然后照样把点击落到
-            # 世界画面里 —— 看到的就是“点到地图外面去了”。
-            confirmed = self._map_looks_open()
-            if confirmed is None:
-                # 读不到字（截图失败/OCR 未起）→ 无法判断，按原行为继续
-                hint += " / OCR 没读到文字（无法确认，按原行为继续）"
-            elif confirmed:
-                hint += " / OCR 确认地图已开"
-            else:
-                # 明确读到“世界画面” → M 可能被吃掉了，补按一次（只是尝试）
-                self.log("按 M 后 OCR 读到的是世界画面（M 可能被吃掉了）→ 补按一次")
-                self.game.sleep(0.4)
-                self.game.tap(key)
-                self.game.sleep(0.8)
-                confirmed = self._map_looks_open()
-                if st is not None:
-                    st.metric(第二次按M=True, 确认地图=confirmed)
-                if confirmed:
-                    hint += " / 补按一次后确认地图已开"
-                elif confirmed is None:
-                    hint += " / 补按后仍读不到文字（无法确认，按原行为继续）"
-                else:
-                    hint += " / 补按后仍没认出地图（可能是识别不准，继续按原流程走）"
-            # 只记录，不阻断：3.29.4 能正常寻路，就是因为这里不会 return False
-            self._map_confirmed = True
+            # 只记录，**绝不因此再按一次 M**（再按会关掉地图）
             self.log(f"[开图] 按M后画面变化 {diff:.2f}（{hint}）；"
                      f"之后 0.25s 又变化 {still:.3f}")
             self._last_map_frame = after2
+            self._map_confirmed = True
             if st is not None:
                 st.ok(diff=round(diff, 3), still=round(still, 3), hint=hint,
-                      按M=True, 确认地图=self._map_confirmed)
+                      按M=True)
             return True
 
     def recover_ui(self, reason: str = "") -> None:

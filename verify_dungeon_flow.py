@@ -404,6 +404,14 @@ check("OCR「当前位置」→ 认出是地图界面",
 check("OCR 游戏世界（没有地图字样）→ 不算地图",
       _map_runner.text_looks_like_map(
           "获得了【优秀的冰牙蓝之牙】 击杀小怪") is False)
+# 世界画面的任务追踪栏里有「任务目标 / 任务奖励」，不能算地图（3.29.8 实测踩过）
+for _wtxt in (
+    "222花闲麻赤砂苑原 角灵鹿 暂无任务 后续任务即将开放 任务目标 任务奖励 设置",
+    "222花滋闲麻赤砂苑原 暂无任务 后续任务即将开放 任务目标 任务奖励 灵鹿 设置",
+    "【18] 蔓角灵鹿 222花闲麻赤砂苑原 暂无任务 任务目标 任务奖励 仓库 设置",
+):
+    check("世界画面（含任务目标/任务奖励）→ 绝不算地图",
+          _map_runner.text_looks_like_map(_wtxt) is False, _wtxt[:30])
 
 # ---- 5e) 疲劳一直读不到 → 不能死等，要切去打BOSS --------------------
 p_ff = build_profile()
@@ -496,7 +504,8 @@ try:
     check("地图本来开着 → 照常按 M（不做“跳过按M”的高风险判断）",
           _ok_mo is True and g_mo.m_taps >= 1, f"m_taps={g_mo.m_taps}")
 
-    # ③ M 被吃掉（按了地图没开）→ 仍然返回 True（流程继续，靠点击/外层重试）
+    # ③ M 被吃掉（按了地图没开）→ 仍然返回 True，而且**绝不补按第二次**
+    #    （第二次按 M 会把已经打开的地图关掉，正是 3.29.6~3.29.8 寻路失败的根因）
     class _DeadKeyGame(_MapGame):
         def tap(self, name):
             if str(name) == "m":
@@ -508,12 +517,10 @@ try:
     logs_dk = []
     r_dk = df.DungeonRunner(g_dk, build_profile(), log=logs_dk.append)
     _ok_dk = r_dk.open_map()
-    check("M 被吃掉也返回 True（不中止寻路/进本），并补按一次",
-          _ok_dk is True and g_dk.m_taps == 2,
-          f"ok={_ok_dk} m_taps={g_dk.m_taps}")
-    check("M 被吃掉时日志说明「补按一次」",
-          any("补按一次" in l for l in logs_dk),
-          str([l for l in logs_dk if "补按" in l][:2]))
+    check("M 被吃掉也返回 True（不中止寻路/进本）",
+          _ok_dk is True, repr(_ok_dk))
+    check("★ 只按 1 次 M（绝不补按第二次，否则会把地图关掉）",
+          g_dk.m_taps == 1, f"m_taps={g_dk.m_taps}")
 
     # ④ OCR 一个字都读不到 → 也不中止
     g_none = _MapGame(open_at_start=False, show_taskbar=False)
