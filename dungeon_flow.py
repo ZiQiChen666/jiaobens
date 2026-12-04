@@ -187,6 +187,9 @@ DEFAULT_PROFILE: dict = {
         # 不够就原地挂机到 fatigue_exit_wait 秒（0 = 用 boss_seconds）再退。
         "fatigue_exit_gain": 60,
         "fatigue_exit_wait": 0.0,
+        # 连续几次读不到疲劳就当作「疲劳到底了」，先切去打BOSS。
+        # 不然 OCR 一直失败 → 永远挂在打怪点，永远不去 BOSS（日志里就是这样）。
+        "fatigue_fail_limit": 3,
     },
     "warehouse": {
         "enabled": True,
@@ -1363,6 +1366,7 @@ class DungeonRunner:
         # 进本时的疲劳值（退出前用来核对有没有真的打完）
         self._entry_fatigue = None
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
+        self._fatigue_fail = 0                # 连续多少次没读到疲劳
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
         self._last_fight_started = None
@@ -2476,15 +2480,18 @@ class DungeonRunner:
                     self.game.snapshot(f"fail_没走动_{desc}")
                     txt = self.ocr_full_text(fr2).strip().replace(chr(10), " ")
                     self.log(f"[寻路][诊断] 整屏 OCR：{txt[:90] or '（没读到字）'}")
+                    # 关键字：游戏实际 OCR 出来的是「当前位置」，旧代码只认
+                    # 「当前所在」→ 地图开着也判不出来。这里补齐，但只放
+                    # 地图面板独有的字（「任务目标/地图」世界画面里也有，不能放）。
+                    looks_map = any(k in txt for k in (
+                        "当前位置", "当前所在", "自动寻路", "传送门", "危险区域"))
                     if st is not None:
-                        st.metric(ocr_像地图=bool(("当前所在" in txt)
-                                                  or ("自动寻路" in txt)),
-                                  ocr=txt[:60])
+                        st.metric(ocr_像地图=looks_map, ocr=txt[:60])
                     if "无法到达" in txt:
                         bad = True
                         self.log("[寻路][诊断] 游戏提示「该位置无法到达」→ "
                                  "换附近的地图点重点（不能站在原地打怪）")
-                    elif ("当前所在" in txt) or ("自动寻路" in txt):
+                    elif looks_map:
                         bad = True
                         self.log("[寻路][诊断] OCR 认到地图界面 → 点没落到地图上"
                                  "（或者地图没关/没开），换附近点重点")
@@ -2902,12 +2909,32 @@ class DungeonRunner:
             return "farm"
         return default
 
+    def fatigue_fail_streak(self) -> int:
+        """连续多少次没读到疲劳。"""
+        return int(getattr(self, "_fatigue_fail", 0) or 0)
+
+    def _note_fatigue(self, current) -> None:
+        """记录一次疲劳读取结果：读到就清零，读不到就 +1。"""
+        if current is not None:
+            self._fatigue_fail = 0
+        else:
+            self._fatigue_fail = int(getattr(self, "_fatigue_fail", 0) or 0) + 1
+
+    def _fatigue_fail_limit(self) -> int:
+        """连续多少次读不到疲劳就切去打BOSS（默认 3）。"""
+        try:
+            return max(1, int((self.p.get("loop") or {})
+                              .get("fatigue_fail_limit", 3) or 3))
+        except (TypeError, ValueError):
+            return 3
+
     def fatigue_value(self):
         """读一次疲劳值，返回当前值（读不到返回 None）。"""
         cfg = self.p.get("fatigue") or {}
         if not cfg.get("enabled", True):
             return None
         current, maximum, msg = self.fatigue_check()
+        self._note_fatigue(current)
         if current is None:
             self.log(f"疲劳读不到（{msg}）")
             return None
@@ -3684,8 +3711,19 @@ class DungeonRunner:
                 next_fatigue = elapsed + fatigue_every
                 self.clear_settings_overlay(f"{desc}·查疲劳前")
                 current, maximum, msg = self.fatigue_check(keep_attacking=True)
+                self._note_fatigue(current)
                 if current is None:
-                    self.log(f"疲劳读不到（{msg}），继续{desc}")
+                    # 连续读不到不能一直挂下去（会“死等”永远不去打BOSS）
+                    fail = self.fatigue_fail_streak()
+                    limit = self._fatigue_fail_limit()
+                    self.log(f"疲劳读不到（{msg}），继续{desc}"
+                             f"（连续第 {fail} 次，超过 {limit} 次就先去打BOSS）")
+                    if fail >= limit and action == "farm":
+                        self.log(f"⚠ 连续 {fail} 次读不到疲劳 → 判定「疲劳到底了」，"
+                                 "先切去打BOSS（不然会一直挂在这里）")
+                        self._switch_to = "boss"
+                        self._fatigue_fail = 0
+                        break
                 else:
                     low, high = self.fatigue_limits()
                     want = self.next_action_for(current, action)
