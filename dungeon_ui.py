@@ -834,6 +834,29 @@ class DungeonTab(QWidget):
         self.chk_link.toggled.connect(self._save_from_ui)
         g.addWidget(self.chk_link, 10, 0, 1, 4)
 
+        # ---- 分批打 BOSS（4 开算力不够时用）----
+        row_batch = QHBoxLayout()
+        row_batch.addWidget(QLabel("同时打BOSS"))
+        self.spin_batch_size = QSpinBox()
+        self.spin_batch_size.setRange(0, 8)
+        self.spin_batch_size.setValue(2)
+        self.spin_batch_size.setFixedWidth(60)
+        self.spin_batch_size.setSuffix(" 个窗口")
+        self.spin_batch_size.setToolTip(
+            "同一时间最多几个窗口进副本/BOSS；"
+            "4 开同时打算力不够（OCR+截图+点击抢 CPU），建议 2；"
+            "名额满的窗口继续在打怪点后台挂机，前面打完就自动轮换；"
+            "填 0 = 不限制。和「跨图打BOSS」页共用同一份名额。")
+        self.spin_batch_size.valueChanged.connect(self._save_from_ui)
+        row_batch.addWidget(self.spin_batch_size)
+        row_batch.addWidget(QLabel("等名额的窗口每"))
+        self.spin_batch_poll = self._dspin(5.0, 120.0, 20.0, None, 0, 0)
+        self.spin_batch_poll.setSingleStep(5.0)
+        row_batch.addWidget(self.spin_batch_poll)
+        row_batch.addWidget(_hint("秒重试（期间在打怪点后台挂机）"), 1)
+        row_batch.addStretch(1)
+        g.addLayout(row_batch, 11, 0, 1, 4)
+
         row_wh = QHBoxLayout()
         self.chk_warehouse = QCheckBox("打完 BOSS 一键放入仓库")
         self.chk_warehouse.setChecked(True)
@@ -850,7 +873,7 @@ class DungeonTab(QWidget):
         self.spin_wh_gap = self._dspin(0.0, 5.0, 0.5, None, 0, 0)
         row_wh.addWidget(self.spin_wh_gap)
         row_wh.addStretch(1)
-        g.addLayout(row_wh, 11, 0, 1, 4)
+        g.addLayout(row_wh, 12, 0, 1, 4)
 
         self.chk_allow_grab = QCheckBox(
             "允许抢占鼠标键盘（引路宏 / 前台模式需要）"
@@ -861,7 +884,7 @@ class DungeonTab(QWidget):
             "标定点的点击方式由右边「标定点位用真实鼠标点击」控制。"
         )
         self.chk_allow_grab.toggled.connect(self._save_from_ui)
-        g.addWidget(self.chk_allow_grab, 12, 0, 1, 2)
+        g.addWidget(self.chk_allow_grab, 13, 0, 1, 2)
 
         self.chk_click_real = QCheckBox(
             "标定点位用真实鼠标点击（推荐）"
@@ -873,7 +896,7 @@ class DungeonTab(QWidget):
             "不勾：只用 PostMessage 后台点击（部分游戏会点歪、角色跑乱）。"
         )
         self.chk_click_real.toggled.connect(self._save_from_ui)
-        g.addWidget(self.chk_click_real, 12, 2, 1, 2)
+        g.addWidget(self.chk_click_real, 13, 2, 1, 2)
 
         row_mode = QHBoxLayout()
         row_mode.addWidget(QLabel("输入模式"))
@@ -898,7 +921,7 @@ class DungeonTab(QWidget):
         self.chk_block_input.toggled.connect(self._save_from_ui)
         row_mode.addWidget(self.chk_block_input)
         row_mode.addStretch(1)
-        g.addLayout(row_mode, 13, 0, 1, 4)
+        g.addLayout(row_mode, 14, 0, 1, 4)
 
         row_sim = QHBoxLayout()
         row_sim.addWidget(QLabel("识别相似度"))
@@ -917,7 +940,7 @@ class DungeonTab(QWidget):
         self.chk_settings_esc.toggled.connect(self._save_from_ui)
         row_sim.addWidget(self.chk_settings_esc)
         row_sim.addStretch(1)
-        g.addLayout(row_sim, 14, 0, 1, 4)
+        g.addLayout(row_sim, 15, 0, 1, 4)
 
         row_gap = QHBoxLayout()
         self.chk_pickup_on_a = QCheckBox("每次平A后都拾取")
@@ -937,7 +960,7 @@ class DungeonTab(QWidget):
         self.chk_mount.toggled.connect(self._save_from_ui)
         row_gap.addWidget(self.chk_mount)
         row_gap.addStretch(1)
-        g.addLayout(row_gap, 15, 0, 1, 4)
+        g.addLayout(row_gap, 16, 0, 1, 4)
 
         row_keys = QHBoxLayout()
         row_keys.addWidget(QLabel("开图键"))
@@ -960,7 +983,7 @@ class DungeonTab(QWidget):
         self.chk_skills.toggled.connect(self._save_from_ui)
         row_keys.addWidget(self.chk_skills)
         row_keys.addStretch(1)
-        g.addLayout(row_keys, 16, 0, 1, 4)
+        g.addLayout(row_keys, 17, 0, 1, 4)
 
         return box
 
@@ -1454,6 +1477,10 @@ class DungeonTab(QWidget):
                 float(loop.get("fatigue_delta_every", 15.0) or 15.0))
             self.spin_fatigue_delta_kill.setValue(
                 int(loop.get("fatigue_delta_kill", 50) or 50))
+            self.spin_batch_size.setValue(
+                int(loop.get("boss_batch_size", 2) or 0))
+            self.spin_batch_poll.setValue(
+                float(loop.get("boss_batch_poll", 20.0) or 20.0))
             self.chk_potion_timer.setChecked(
                 bool(farm.get("potion_timer_enabled", False)))
             self.spin_potion_timer.setValue(
@@ -1644,6 +1671,8 @@ class DungeonTab(QWidget):
             "fatigue_delta_enabled": bool(self.chk_fatigue_delta.isChecked()),
             "fatigue_delta_every": float(self.spin_fatigue_delta_every.value()),
             "fatigue_delta_kill": int(self.spin_fatigue_delta_kill.value()),
+            "boss_batch_size": int(self.spin_batch_size.value()),
+            "boss_batch_poll": float(self.spin_batch_poll.value()),
             "boss_seconds": float(self.spin_seconds.value()),
             "fatigue_every": float(self.spin_fatigue_every.value()),
             "link_fatigue": bool(self.chk_link.isChecked()),

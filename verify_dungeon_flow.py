@@ -418,6 +418,79 @@ check("设置菜单兜底也不整屏 OCR（只读已框选区域）",
       bool(_rects_seen) and not _big,
       f"rects={_rects_seen}")
 
+# ---- 5h) 副本流程也分批：名额满 → 在打怪点后台挂机（不进本）----------
+import boss_batch
+
+_p_batch = build_profile()
+_p_batch["loop"] = dict(_p_batch["loop"], boss_batch_size=2,
+                        boss_batch_poll=5.0, boss_batch_lease=900.0)
+boss_batch.release_all()
+try:
+    # ① 名额满（2 个），第 3 个窗口拿不到 → 只在原地挂机，不进本
+    boss_batch.acquire(0xA1, limit=2)
+    boss_batch.acquire(0xA2, limit=2)
+    g_bw = FakeGame()
+    logs_bw = []
+    r_bw = df.DungeonRunner(g_bw, _p_batch, log=logs_bw.append)
+    r_bw.game.hwnd = 0xA3
+    _farm_calls = {"n": 0}
+
+    def _fake_combat(sec, **_kw):
+        _farm_calls["n"] += 1
+        if _farm_calls["n"] >= 2:
+            r_bw.stopped = True
+    r_bw.combat = _fake_combat
+    _got = r_bw.wait_boss_slot()
+    check("副本流程分批：名额满 → 拿不到名额（先在原地/打怪点挂机）",
+          _got is False and _farm_calls["n"] >= 2,
+          f"got={_got} combat={_farm_calls['n']}")
+    check("副本流程分批：日志写明「先在打怪点后台挂机」",
+          any("先在打怪点后台挂机" in l for l in logs_bw),
+          str([l for l in logs_bw if "分批" in l][:2]))
+
+    # ② 名额空出来 → 拿到名额
+    boss_batch.release(0xA1)
+    g_ok = FakeGame()
+    r_ok = df.DungeonRunner(g_ok, _p_batch, log=lambda _s: None)
+    r_ok.game.hwnd = 0xA3
+    _ok_slot = r_ok.wait_boss_slot()
+    check("副本流程分批：名额空出来 → 拿到名额可以进本",
+          _ok_slot is True, str(_ok_slot))
+    r_ok.release_boss_slot()
+    check("副本流程分批：release 后名额被释放（不会一直占着）",
+          boss_batch.active_count() == 1, str(boss_batch.active_count()))
+
+    # ③ boss_round 抛异常也要归还名额（用假 game 让它提前失败）
+    boss_batch.release_all()
+    g_ex = FakeGame()
+    r_ex = df.DungeonRunner(g_ex, _p_batch, log=lambda _s: None)
+    r_ex.game.hwnd = 0xA4
+
+    def _boom(self, seconds=None):
+        raise RuntimeError("模拟崩溃")
+    _real_inner = df.DungeonRunner._boss_round_inner
+    df.DungeonRunner._boss_round_inner = _boom
+    try:
+        try:
+            r_ex.boss_round()
+        except RuntimeError:
+            pass
+    finally:
+        df.DungeonRunner._boss_round_inner = _real_inner
+    check("副本流程分批：boss_round 崩溃也会归还名额",
+          boss_batch.active_count() == 0, str(boss_batch.active_count()))
+
+    # ④ 0 = 不限制
+    _p_free = build_profile()
+    _p_free["loop"] = dict(_p_free["loop"], boss_batch_size=0)
+    boss_batch.release_all()
+    g_fr = FakeGame()
+    r_fr = df.DungeonRunner(g_fr, _p_free, log=lambda _s: None)
+    check("副本流程分批：填 0 = 不限制（直接进本）",
+          r_fr.wait_boss_slot() is True, "")
+finally:
+    boss_batch.release_all()
+
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()
 p7["farm"]["boss_hp"] = {"roi": None, "min_fill": 0.15, "miss": 3}

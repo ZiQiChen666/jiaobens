@@ -39,6 +39,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+import boss_batch
 import flow_log
 
 import creature_curios_keyer as app
@@ -1373,6 +1374,7 @@ class DungeonRunner:
         self._entry_fatigue = None
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
         self._fatigue_fail = 0                # 连续多少次没读到疲劳
+        self._boss_slot_held = False           # 当前是否占着「分批」名额
         self._last_ocr_area = ("", None)      # 上一次 OCR 读的是哪块区域
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
@@ -4325,12 +4327,101 @@ class DungeonRunner:
         except Exception:
             pass
 
+    # ---- 分批打 BOSS（和跨图共用同一个闸门）----
+    def batch_size(self) -> int:
+        """同一时间最多几个窗口进副本（0 = 不限制）。"""
+        try:
+            return max(0, int((self.p.get("loop") or {})
+                              .get("boss_batch_size", 2) or 0))
+        except (TypeError, ValueError):
+            return 2
+
+    def batch_poll(self) -> float:
+        """等名额时多久重试一次（秒）。"""
+        try:
+            return max(5.0, float((self.p.get("loop") or {})
+                                  .get("boss_batch_poll", 20.0) or 20.0))
+        except (TypeError, ValueError):
+            return 20.0
+
+    def batch_lease(self) -> float:
+        try:
+            return max(30.0, float((self.p.get("loop") or {})
+                                   .get("boss_batch_lease", 900.0) or 900.0))
+        except (TypeError, ValueError):
+            return 900.0
+
+    def batch_hwnd(self) -> int:
+        try:
+            return int(getattr(self.game, "hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def wait_boss_slot(self) -> bool:
+        """等一个「进副本/BOSS」名额；等的时候在打怪点后台挂机。
+
+        True = 拿到名额（调用方用完要 release）；False = 被停止/挂机失败。
+        """
+        limit = self.batch_size()
+        if limit <= 0:
+            self.log("[分批] boss_batch_size=0 → 不限制同时进副本的窗口数")
+            return True
+        poll = self.batch_poll()
+        hwnd = self.batch_hwnd()
+        lease = self.batch_lease()
+        while not self._stopping():
+            ok, why = boss_batch.acquire(hwnd, limit=limit, lease=lease)
+            if ok:
+                self.log(f"[分批] {why} → 可以进副本打BOSS"
+                         f"（同批最多 {limit} 个窗口）")
+                if self.trace is not None:
+                    try:
+                        self.trace.metric(分批名额=True, 说明=why)
+                    except Exception:
+                        pass
+                return True
+            self.log(f"[分批] {why} → 先在打怪点后台挂机，"
+                     f"{poll:.0f}s 后再试（疲劳到了也先不打）")
+            if self.trace is not None:
+                try:
+                    self.trace.metric(分批等待=True, 说明=why)
+                except Exception:
+                    pass
+            farm = self._farm()
+            point = farm.get("farm_pt")
+            if point:
+                # 没名额就回打怪点原地挂机（不移动、不进本）
+                self.combat(poll, desc="等名额·打怪点挂机", action=None)
+            else:
+                # 没标打怪点：就在原地后台挂机等
+                self.combat(poll, desc="等名额·原地挂机", action=None)
+        return False
+
+    def release_boss_slot(self) -> None:
+        try:
+            import boss_batch as _bb
+            _bb.release(self.batch_hwnd())
+        except Exception:
+            pass
+
     def boss_round(self, seconds: Optional[float] = None) -> bool:
         """一次 BOSS 副本：进本 → BOSS 点 → 打怪 → 拾取 → 退出。
 
         勾了「引路宏」时，进本 + 跑到 BOSS 这段改播放录制的鼠标宏，
         不再依赖地图点位；宏跑完若没看到 BOSS 身形，可选择回退到地图点位。
         """
+        # 分批：先拿名额，拿不到就在打怪点后台挂机等（不进本）
+        if not self.wait_boss_slot():
+            return self._failed("等分批名额时被停止")
+        self._boss_slot_held = True
+        try:
+            return self._boss_round_inner(seconds)
+        finally:
+            self._boss_slot_held = False
+            self.release_boss_slot()
+
+    def _boss_round_inner(self, seconds: Optional[float] = None) -> bool:
+        """boss_round 的主体（名额已经在外面拿到了）。"""
         if self.nav_macro_enabled():
             self.log("用引路宏导航（鼠标宏）：进本/跑向 BOSS 不再点地图")
             self._remember_entry_fatigue("引路宏进本前")
@@ -4505,11 +4596,7 @@ class DungeonRunner:
             if self._sleep_with_stop(gap):
                 break
         # 结束时归还「分批打BOSS」的名额（停止/出错都不能占着）
-        try:
-            import boss_batch
-            boss_batch.release(getattr(self.game, "hwnd", 0))
-        except Exception:
-            pass
+        self.release_boss_slot()
         self.log(f"结束：成功 {self.stats['ok']} 轮 / 失败 {self.stats['fail']} 轮")
         return self.stats["ok"]
 

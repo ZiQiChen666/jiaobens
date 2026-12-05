@@ -12,6 +12,25 @@
 
 ---
 
+## 3.29.8 — 2026-12-04
+
+**分批打 BOSS 也支持「副本流程」页**（3.29.7 只做了跨图）。
+
+- `DungeonRunner` 新增与跨图同样的方法：`batch_size()` / `batch_poll()` /
+  `batch_lease()` / `wait_boss_slot()` / `release_boss_slot()`。
+- `boss_round()` 拆成两层：外层先 `wait_boss_slot()` 拿名额，
+  拿不到就 `combat(poll)` 在打怪点后台挂机等；拿到的走 `_boss_round_inner()`，
+  用 `try/finally` 保证任何情况都归还名额。
+- `run()` 结束时也 `release_boss_slot()` 兜底。
+- **两页共用同一个闸门**（`boss_batch`）：副本流程 + 跨图 同时进本的窗口数
+  加在一起不超过 `boss_batch_size`。
+- 「副本流程」页新增界面：`同时打BOSS [2] 个窗口`、
+  `等名额的窗口每 [20] 秒重试`。
+- 自检新增 6 条：名额满时在打怪点挂机 / 日志说明 / 拿到名额 /
+  release 释放 / boss_round 崩溃也归还 / 0=不限制。
+
+---
+
 ## 3.29.7 — 2026-12-04
 
 **跨图分批打 BOSS**（4 开同时打算力不够 → 改成轮流打）。
