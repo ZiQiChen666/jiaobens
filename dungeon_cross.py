@@ -16,6 +16,7 @@ import json
 import os
 from typing import Optional
 
+import boss_batch
 import dungeon_flow as df
 
 PROFILE_NAME = "cross_profile.json"
@@ -621,6 +622,76 @@ class CrossRunner(df.DungeonRunner):
         return self.run_steps([], "回程")
 
     # ---- ① 图2 挂机 ----
+    # ---- 分批打 BOSS：名额 ----
+    def _batch_size(self) -> int:
+        try:
+            return max(0, int((self.p.get("loop") or {})
+                              .get("boss_batch_size", 2) or 0))
+        except (TypeError, ValueError):
+            return 2
+
+    def _batch_lease(self) -> float:
+        try:
+            return max(30.0, float((self.p.get("loop") or {})
+                                   .get("boss_batch_lease", 900.0) or 900.0))
+        except (TypeError, ValueError):
+            return 900.0
+
+    def _batch_poll(self) -> float:
+        try:
+            return max(5.0, float((self.p.get("loop") or {})
+                                  .get("boss_batch_poll", 20.0) or 20.0))
+        except (TypeError, ValueError):
+            return 20.0
+
+    def _hwnd(self) -> int:
+        try:
+            return int(getattr(self.game, "hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def wait_boss_slot(self) -> bool:
+        """等一个「进副本/BOSS」名额；等的时候在打怪点后台挂机。
+
+        返回值：
+          True  = 拿到名额（可以进本打 BOSS），并且已经释放/还没占用；
+          False = 被停止 / 挂机失败。
+        拿到名额后由调用方在 finally 里 release。
+        """
+        limit = self._batch_size()
+        if limit <= 0:
+            self.log("[分批] boss_batch_size=0 → 不限制同时打BOSS的窗口数")
+            return True
+        poll = self._batch_poll()
+        hwnd = self._hwnd()
+        lease = self._batch_lease()
+        while not self._stopping():
+            # 名额上限/租约都用**当前这份配置**，不依赖全局读盘
+            ok, why = boss_batch.acquire(hwnd, limit=limit, lease=lease)
+            if ok:
+                self.log(f"[分批] {why} → 可以进本打BOSS"
+                         f"（同批最多 {limit} 个窗口）")
+                if hasattr(self, "trace") and self.trace is not None:
+                    try:
+                        self.trace.metric(分批名额=True, 说明=why)
+                    except Exception:
+                        pass
+                return True
+            self.log(f"[分批] {why} → 先在打怪点后台挂机，"
+                     f"{poll:.0f}s 后再试（疲劳到了也先不打）")
+            if hasattr(self, "trace") and self.trace is not None:
+                try:
+                    self.trace.metric(分批等待=True, 说明=why)
+                except Exception:
+                    pass
+            point = self.current_farm_point() or {}
+            name = str(point.get("name") or "打怪点")
+            self.combat(poll, desc=f"等名额·{name}挂机", action=None)
+        return False
+
+    def release_boss_slot(self) -> None:
+        boss_batch.release(self._hwnd())
+
     def farm_loop(self, already_there: bool = False) -> bool:
         point = self.current_farm_point()
         if not point or not point.get("pt"):
@@ -663,6 +734,9 @@ class CrossRunner(df.DungeonRunner):
                         for s in go_steps + back_steps)
         has_exit = any(str(s.get("type")) == "exit"
                        for s in go_steps + back_steps)
+        # 分批：先拿名额，拿不到就在打怪点后台挂机等（不去图1）
+        if not self.wait_boss_slot():
+            return False
         self.log("=== 图2 → 图1：走「去程路径」===")
         self.ensure_mount()
         if not self.run_forward_path():
@@ -831,8 +905,12 @@ class CrossRunner(df.DungeonRunner):
         if self._stopping():
             self._round_summary(False, "已停止")
             return True
-        if not self.trip_to_boss():
-            self._round_summary(False, self._fail_reason or "去图1打BOSS失败")
-            return self._failed("去图1打BOSS失败")
+        try:
+            if not self.trip_to_boss():
+                self._round_summary(False, self._fail_reason or "去图1打BOSS失败")
+                return self._failed("去图1打BOSS失败")
+        finally:
+            # 不管成功失败都要归还名额，否则其它窗口永远排不上
+            self.release_boss_slot()
         self._round_summary(True, "")
         return True

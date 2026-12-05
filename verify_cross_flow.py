@@ -664,6 +664,98 @@ check("多开两个窗口各用不同映射（小怪/BOSS 都不串）",
       str((_p_slot_a["farm"].get("boss_pt"),
            _p_slot_b["farm"].get("boss_pt"))))
 
+# ---- 分批打 BOSS：名额限制 + 轮换 ----
+import boss_batch
+
+df = dc.df
+_orig_load = df.load_profile
+
+
+def _fake_profile(batch, poll=5.0, lease=900.0):
+    prof = df._merge(df.DEFAULT_PROFILE, {"loop": {
+        "boss_batch_size": batch, "boss_batch_poll": poll,
+        "boss_batch_lease": lease}})
+    df.load_profile = lambda path=None: prof
+    return prof
+
+
+boss_batch.release_all()
+try:
+    # ① 上限 2 → 第 3 个拿不到
+    ok1, _ = boss_batch.acquire(0x111, limit=2)
+    ok2, _ = boss_batch.acquire(0x222, limit=2)
+    ok3, why3 = boss_batch.acquire(0x333, limit=2)
+    check("分批：同时最多 2 个窗口拿到名额",
+          ok1 is True and ok2 is True and ok3 is False, why3)
+
+    # ② 前面一个释放 → 后面的轮换上来
+    boss_batch.release(0x111)
+    ok3b, _ = boss_batch.acquire(0x333, limit=2)
+    check("分批：前面一个打完 → 后面的窗口轮换拿到名额",
+          ok3b is True, str(ok3b))
+    check("分批：现在的占用者是 0x222 / 0x333",
+          boss_batch.active_count() == 2, str(boss_batch.active_count()))
+
+    # ③ 重复申请自己的名额
+    again, _ = boss_batch.acquire(0x222, limit=2)
+    check("分批：重复申请自己的名额 → 成功（不会自己卡自己）",
+          again is True, str(again))
+
+    # ④ 租约过期自动回收（崩溃/卡死不会永久占名额）
+    boss_batch.release_all()
+    boss_batch.acquire(0x444, limit=1, lease=30.0)
+    import time as _t
+    with boss_batch._LOCK:
+        boss_batch._HOLDERS[0x444]["renew"] = _t.monotonic() - 999
+    ok5, why5 = boss_batch.acquire(0x555, limit=1, lease=30.0)
+    check("分批：名额租约过期会被自动回收（崩溃不会卡住）",
+          ok5 is True, why5)
+
+    # ⑤ 0 = 不限制
+    boss_batch.release_all()
+    _r1, _ = boss_batch.acquire(0x666, limit=0)
+    _r2, _ = boss_batch.acquire(0x777, limit=0)
+    _r3, _ = boss_batch.acquire(0x888, limit=0)
+    check("分批：填 0 = 不限制（几个都能进）",
+          _r1 and _r2 and _r3, f"{_r1},{_r2},{_r3}")
+finally:
+    boss_batch.release_all()
+
+# 跨图流程：名额被占 → 在打怪点挂机等，拿不到就不进本
+_p_batch1 = df._merge(df.DEFAULT_PROFILE, {"loop": {
+    "boss_batch_size": 1, "boss_batch_poll": 5.0, "boss_batch_lease": 900.0}})
+boss_batch.release_all()
+boss_batch.acquire(0x999, limit=1)
+try:
+    _r_wait = dc.CrossRunner(FakeGame(), _p_batch1, log=lambda _s: None)
+    _r_wait.game.hwnd = 0xAAA
+    _farmed = {"n": 0}
+
+    def _fake_combat(sec, **_kw):
+        _farmed["n"] += 1
+        if _farmed["n"] >= 2:          # 挂两轮后停，防止死循环
+            _r_wait.stopped = True
+    _r_wait.combat = _fake_combat
+    _r_wait.current_farm_point = lambda: {"name": "犀牛"}
+    _got = _r_wait.wait_boss_slot()
+    check("分批：名额被占 → 拿不到名额（先在打怪点挂机等）",
+          _got is False and _farmed["n"] >= 2,
+          f"got={_got} farmed={_farmed['n']}")
+
+    boss_batch.release_all()
+    _r_ok = dc.CrossRunner(FakeGame(), _p_batch1, log=lambda _s: None)
+    _r_ok.game.hwnd = 0xBBB
+    _r_ok.current_farm_point = lambda: {"name": "犀牛"}
+    _ok_slot = _r_ok.wait_boss_slot()
+    check("分批：名额空出来 → 拿到名额可以进本",
+          _ok_slot is True, str(_ok_slot))
+    _r_ok.release_boss_slot()
+    check("分批：release 之后名额被释放",
+          boss_batch.active_count() == 0, str(boss_batch.active_count()))
+finally:
+    boss_batch.release_all()
+    df.load_profile = _orig_load
+
 print()
 if fails:
     print("FAIL:", fails)

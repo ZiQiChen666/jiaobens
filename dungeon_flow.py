@@ -190,6 +190,12 @@ DEFAULT_PROFILE: dict = {
         # 连续几次读不到疲劳就当作「疲劳到底了」，先切去打BOSS。
         # 不然 OCR 一直失败 → 永远挂在打怪点，永远不去 BOSS（日志里就是这样）。
         "fatigue_fail_limit": 3,
+        # 分批打 BOSS：同一时间最多几个窗口进副本（0 = 不限制）。
+        # 4 开同时打 BOSS 算力不够（OCR+截图+点击抢 CPU），1~2 个很稳，
+        # 其余窗口在打怪点后台挂机，等前面的打完再轮换上去。
+        "boss_batch_size": 2,
+        "boss_batch_poll": 20.0,      # 等名额时多久重试一次（秒）
+        "boss_batch_lease": 900.0,    # 名额租约（秒）：窗口崩溃也能自动回收
     },
     "warehouse": {
         "enabled": True,
@@ -4498,6 +4504,12 @@ class DungeonRunner:
                 break
             if self._sleep_with_stop(gap):
                 break
+        # 结束时归还「分批打BOSS」的名额（停止/出错都不能占着）
+        try:
+            import boss_batch
+            boss_batch.release(getattr(self.game, "hwnd", 0))
+        except Exception:
+            pass
         self.log(f"结束：成功 {self.stats['ok']} 轮 / 失败 {self.stats['fail']} 轮")
         return self.stats["ok"]
 

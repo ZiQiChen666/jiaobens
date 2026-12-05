@@ -544,6 +544,31 @@ class CrossTab(QWidget):
         self.chk_until_high.toggled.connect(self._save_from_ui)
         g.addWidget(self.chk_until_high, 5, 0, 1, 4)
 
+        # ---- 分批打 BOSS（4 开算力不够时用）----
+        row_batch = QHBoxLayout()
+        row_batch.addWidget(QLabel("同时打BOSS"))
+        self.spin_batch_size = QSpinBox()
+        self.spin_batch_size.setRange(0, 8)
+        self.spin_batch_size.setValue(2)
+        self.spin_batch_size.setFixedWidth(60)
+        self.spin_batch_size.setSuffix(" 个窗口")
+        self.spin_batch_size.setToolTip(
+            "同一个程序里，最多同时有几个窗口进副本/BOSS；"
+            "4 开同时打 BOSS 算力不够（OCR+截图+点击抢 CPU），建议 2；"
+            "名额满的窗口继续在打怪点后台挂机，前面打完就自动轮换；"
+            "填 0 = 不限制（四个一起打）。")
+        self.spin_batch_size.valueChanged.connect(self._save_from_ui)
+        row_batch.addWidget(self.spin_batch_size)
+        row_batch.addWidget(QLabel("等名额的窗口每"))
+        self.spin_batch_poll = self._dspin(5.0, 120.0, 20.0)
+        self.spin_batch_poll.setSingleStep(5.0)
+        self.spin_batch_poll.valueChanged.connect(self._save_from_ui)
+        row_batch.addWidget(self.spin_batch_poll)
+        row_batch.addWidget(_hint("秒重试一次（期间在打怪点后台挂机，"
+                                 "疲劳到了也先不打）"), 1)
+        row_batch.addStretch(1)
+        g.addLayout(row_batch, 6, 0, 1, 4)
+
         self.chk_warehouse = QCheckBox(
             "每打完一轮BOSS放一次仓库（一键放入 + 2次ESC）")
         self.chk_warehouse.setChecked(True)
@@ -552,7 +577,7 @@ class CrossTab(QWidget):
             "和「副本流程」的放仓库一样。\n"
             "仓库图标/一键放入点位沿用副本流程 ⑥ 的标定；没标会自动跳过。")
         self.chk_warehouse.toggled.connect(self._save_from_ui)
-        g.addWidget(self.chk_warehouse, 6, 0, 1, 4)
+        g.addWidget(self.chk_warehouse, 7, 0, 1, 4)
         return box
 
     def _build_params(self) -> QWidget:
@@ -1174,6 +1199,10 @@ class CrossTab(QWidget):
                 int(loop.get("fatigue_delta_kill", 50) or 50))
             self.chk_until_high.setChecked(
                 bool(loop.get("until_fatigue_high", True)))
+            self.spin_batch_size.setValue(
+                int(loop.get("boss_batch_size", 2) or 0))
+            self.spin_batch_poll.setValue(
+                float(loop.get("boss_batch_poll", 20.0) or 20.0))
             self.chk_warehouse.setChecked(
                 bool(cross.get("warehouse_each_boss", True)))
 
@@ -2106,6 +2135,8 @@ class CrossTab(QWidget):
         loop["fatigue_delta_every"] = float(self.spin_fatigue_delta_every.value())
         loop["fatigue_delta_kill"] = int(self.spin_fatigue_delta_kill.value())
         loop["until_fatigue_high"] = bool(self.chk_until_high.isChecked())
+        loop["boss_batch_size"] = int(self.spin_batch_size.value())
+        loop["boss_batch_poll"] = float(self.spin_batch_poll.value())
         loop["fatigue_every"] = float(self.spin_fatigue_every.value())
         fatigue["low"] = int(self.spin_low.value())
         fatigue["high"] = int(self.spin_high.value())

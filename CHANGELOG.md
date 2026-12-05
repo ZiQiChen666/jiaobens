@@ -12,6 +12,30 @@
 
 ---
 
+## 3.29.7 — 2026-12-04
+
+**跨图分批打 BOSS**（4 开同时打算力不够 → 改成轮流打）。
+
+- 新增 `boss_batch.py`：进程内的「名额闸门」。
+  `acquire(hwnd, limit, lease)` / `release(hwnd)`，带租约自动回收。
+- `dungeon_cross.CrossRunner`：
+  - 新增 `wait_boss_slot()`：申请名额，拿不到就调 `combat(poll, action=None)`
+    在打怪点后台挂机（不移动、不进本），每 `boss_batch_poll` 秒重试；
+  - `trip_to_boss()` 开头先 `wait_boss_slot()`，拿不到就不去图1；
+  - `run_round()` 用 `try/finally` 保证**成功/失败/异常都归还名额**；
+  - `DungeonRunner.run()` 结束时也 `boss_batch.release()` 兜底。
+- 新增参数：`loop.boss_batch_size`（默认 2，0=不限制）、
+  `loop.boss_batch_poll`（默认 20 秒）、`loop.boss_batch_lease`（默认 900 秒）。
+- 「跨图打BOSS」页 BOSS 区域新增界面：`同时打BOSS [2] 个窗口`、
+  `等名额的窗口每 [20] 秒重试一次`。
+- 打包：`CreatureCuriosKeyer.spec` 加 `boss_batch` 到 hiddenimports。
+- 自检新增 9 条：名额上限 / 轮换 / 重复申请 / 租约回收 / 0=不限制 /
+  名额满时在打怪点挂机（不进本）/ 拿到名额 / release 释放名额。
+
+> 「副本流程」页不受影响。
+
+---
+
 ## 3.29.6 — 2026-12-04
 
 **OCR 只读框选区域，不再整屏**（基于 3.29.5，流程不变）。
