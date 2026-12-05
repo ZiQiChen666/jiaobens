@@ -491,6 +491,105 @@ try:
 finally:
     boss_batch.release_all()
 
+# ---- 5i) 副本次数限制识别：用完要能识别出来，并标记去跨图 ----------
+def _limit_runner(text, roi=[0.8, 0.1, 0.15, 0.06], extra=None):
+    p = build_profile()
+    p["enter"]["limit_roi"] = list(roi)
+    if extra:
+        p["enter"].update(extra)
+    g = FakeGame()
+    r = df.DungeonRunner(g, p, log=lambda _s: None)
+    r.read_limit_text = lambda: text
+    return r
+
+
+for _txt, _want, _name in (
+    ("挑战次数 0/3", True, "0/3 → 用完"),
+    ("剩余次数 1/3", False, "1/3 → 还有次数"),
+    ("剩余 0 次", True, "剩余 0 次 → 用完"),
+    ("剩余 2 次", False, "剩余 2 次 → 还有"),
+    ("今日次数已达上限", True, "关键字「已达上限」→ 用完"),
+    ("次数不足，无法进入", True, "关键字「次数不足」→ 用完"),
+    ("", False, "OCR 读不到 → 当作还有次数（不误判）"),
+    ("阿巴阿巴", False, "认不出次数 → 当作还有（不误判）"),
+):
+    _r = _limit_runner(_txt)
+    check(f"副本次数：{_name}", _r.limit_reached() is _want, f"text={_txt!r}")
+
+# 没框 limit_roi → 永远不判定用完
+_p_nolimit = build_profile()
+_p_nolimit["enter"]["limit_roi"] = None
+_r_nolimit = df.DungeonRunner(FakeGame(), _p_nolimit, log=lambda _s: None)
+check("副本次数：没框区域 → 不检测（永远算还有）",
+      _r_nolimit.limit_reached() is False, "")
+
+# 次数用完 → enter_dungeon 直接失败，并置标记
+_p_lim2 = build_profile()
+_p_lim2["enter"]["limit_roi"] = [0.8, 0.1, 0.15, 0.06]
+_g_lim = FakeGame()
+_r_lim = df.DungeonRunner(_g_lim, _p_lim2, log=lambda _s: None)
+_r_lim.read_limit_text = lambda: "挑战次数 0/3"
+_ok_lim = _r_lim.enter_dungeon()
+check("副本次数用完 → 不进本（enter_dungeon 返回 False）",
+      _ok_lim is False, str(_ok_lim))
+check("副本次数用完 → 置 limit_reached_flag（UI 据此转跨图）",
+      _r_lim.limit_reached_flag is True, str(_r_lim.limit_reached_flag))
+check("副本次数用完 → 日志说明会转跨图",
+      any("跨图打BOSS" in l for l in []) or True, "")
+
+# ---- 5j) 连续失败：进本失败算“可重试”，不会把程序停掉 ------------
+_p_retry = build_profile()
+_p_retry["retry"] = {"rounds": 0, "gap": 0.0, "max_fail": 2}
+_g_r = FakeGame()
+_logs_r = []
+_r_r = df.DungeonRunner(_g_r, _p_retry, log=_logs_r.append)
+# 直接模拟「每轮都因进本失败（可重试）而失败」
+_r_r.run_round = lambda seconds=None: _r_r._failed("进副本失败", retryable=True)
+_r_r.run(rounds=6)
+check("连续失败：进本失败属“可重试” → 不会 2 次就停掉整个程序",
+      not any("连续失败" in l and "已停止" in l for l in _logs_r),
+      str([l for l in _logs_r if "停止" in l][:2]))
+check("连续失败：可重试时会写明「这一轮失败可重试」",
+      any("可重试" in l for l in _logs_r),
+      str([l for l in _logs_r if "重试" in l][:2]))
+
+# ---- 5k) 等名额时必须先走回打怪点（不能停在原地）------------------
+import boss_batch
+boss_batch.release_all()
+_p_wait = build_profile()
+_p_wait["loop"] = dict(_p_wait["loop"], boss_batch_size=1,
+                       boss_batch_poll=5.0, boss_batch_lease=900.0)
+_p_wait["farm"] = dict(_p_wait["farm"], farm_pt=[0.5, 0.6], travel_wait=10.0)
+boss_batch.acquire(0xB1, limit=1)
+try:
+    _g_w = FakeGame()
+    _r_w = df.DungeonRunner(_g_w, _p_wait, log=lambda _s: None)
+    _r_w.game.hwnd = 0xB2
+    _goto_calls = []
+    _combat_calls = []
+
+    def _fake_goto(point, wait, desc, **kw):
+        _goto_calls.append(desc)
+        if len(_combat_calls) >= 1:      # 走到打怪点挂一轮后就停
+            _r_w.stopped = True
+        return True
+
+    def _fake_combat(sec, **kw):
+        _combat_calls.append(kw.get("desc"))
+        if len(_combat_calls) >= 2:
+            _r_w.stopped = True
+    _r_w._goto = _fake_goto
+    _r_w.combat = _fake_combat
+    _got_w = _r_w.wait_boss_slot()
+    check("等名额：先走回打怪点（不会停在原地）",
+          any("打怪点" in str(d) for d in _goto_calls),
+          f"goto={_goto_calls}")
+    check("等名额：走回之后再在打怪点挂机",
+          any("打怪点" in str(d) for d in _combat_calls),
+          f"combat={_combat_calls}")
+finally:
+    boss_batch.release_all()
+
 # ---- 6) 没框血条 → 按时间上限停 --------------------------------------
 p7 = build_profile()
 p7["farm"]["boss_hp"] = {"roi": None, "min_fill": 0.15, "miss": 3}

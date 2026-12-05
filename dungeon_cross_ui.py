@@ -986,6 +986,42 @@ class CrossTab(QWidget):
         if not getattr(self, "_loading", False):
             self._save_multi_slots()
 
+    def start_for_hwnd(self, hwnd: int) -> bool:
+        """给「副本流程」页用：按窗口句柄在某个多开行启动跨图。
+
+        先找哪一行正好是这个窗口；找不到就挑一个「开始」状态的行，
+        把它的窗口下拉框改成这个 hwnd，再按开始。
+        返回是否成功启动。
+        """
+        hwnd = int(hwnd or 0)
+        if not hwnd:
+            return False
+        self._refresh_multi_windows()
+        slot = -1
+        for i, combo in enumerate(getattr(self, "multi_combos", []) or []):
+            if int(combo.currentData() or 0) == hwnd:
+                slot = i
+                break
+        if slot < 0:
+            # 找一个没在跑、且下拉里有这个窗口的行
+            for i, combo in enumerate(self.multi_combos):
+                btn = self.multi_buttons[i]
+                if btn.text() != "开始":
+                    continue
+                idx = combo.findData(hwnd)
+                if idx >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(idx)
+                    combo.blockSignals(False)
+                    slot = i
+                    break
+        if slot < 0:
+            return False
+        if self.multi_buttons[slot].text() != "开始":
+            return False
+        self._toggle_slot(slot)
+        return True
+
     def _toggle_slot(self, slot: int) -> None:
         thread = self.multi_threads.get(slot)
         if thread is not None:

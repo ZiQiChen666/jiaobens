@@ -111,6 +111,11 @@ DEFAULT_PROFILE: dict = {
         "fallback": False,    # 宏跑完没到 BOSS 时，是否回退到地图点位
     },
     "enter": {
+        # 副本「限制次数」识别：框一块显示剩余次数的小区域，用完就去跨图打BOSS
+        "limit_roi": None,        # 归一化区域 [x, y, w, h]
+        "limit_max": 0,           # 每天/每轮总次数（0 = 不按总数判断，只看“剩余0”）
+        "limit_keys": ["已达上限", "次数不足", "次数用完", "今日已用完",
+                       "无法进入", "挑战次数"],
         "dungeon_pt": None,        # 地图1 上的副本入口 [nx, ny]
         "travel_wait": 40.0,       # 走路/寻路到副本口要多久
         "dialog": {"roi": None, "sig": [], "grid": 12, "sim": 0.90},
@@ -242,7 +247,7 @@ DEFAULT_PROFILE: dict = {
         "click_retry": False,
         "safe_esc_ver": 0,
     },
-    "retry": {"rounds": 0, "gap": 8.0, "max_fail": 3},
+    "retry": {"rounds": 0, "gap": 8.0, "max_fail": 8},
 }
 
 
@@ -1375,6 +1380,9 @@ class DungeonRunner:
         self._entry_fatigue_checked = False   # 这次进本有没有尝试读过疲劳
         self._fatigue_fail = 0                # 连续多少次没读到疲劳
         self._boss_slot_held = False           # 当前是否占着「分批」名额
+        self._waiting_at_farm = False          # 等名额时是否已经在打怪点
+        self.limit_reached_flag = False        # 副本次数是否已用完（给 UI 用）
+        self._fail_retryable = False           # 这次失败是不是“可以重试”的
         self._last_ocr_area = ("", None)      # 上一次 OCR 读的是哪块区域
         self._last_fatigue_value = None
         # 上一次 BOSS 战从什么时候开始 / 上限多少（退出前原地挂机算剩余时间用）
@@ -2883,6 +2891,81 @@ class DungeonRunner:
                      f"{min_fill * 100:.0f}% → 也不算加载完成")
         return False
 
+    # ---- 副本「限制次数」识别 ----
+    LIMIT_ZERO_KEYS = ("已达上限", "次数不足", "次数用完", "今日已用完",
+                       "次数已满", "无法进入")
+
+    def read_limit_text(self) -> str:
+        """OCR「副本限制次数」那块小区域；没框/失败返回 ""。"""
+        enter = self.p.get("enter") or {}
+        roi = enter.get("limit_roi")
+        if not roi:
+            return ""
+        fr = self.grab()
+        if fr is None:
+            return ""
+        w, h, data = fr
+        try:
+            rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
+        except Exception:
+            return ""
+        if rect[2] < 6 or rect[3] < 6:
+            return ""
+        try:
+            if not _OCR_LOCK.acquire(timeout=2.0):
+                return ""
+            try:
+                return (app.ocr_text_from_bgra(data, w, h, rect) or "").strip()
+            finally:
+                _OCR_LOCK.release()
+        except Exception:
+            return ""
+
+    def limit_reached(self) -> bool:
+        """副本次数是不是用完了（只在框了 limit_roi 时才判断）。
+
+        判定（任一成立即算用完）：
+          · OCR 文字里有「已达上限 / 次数不足 / 次数用完 …」这类关键字；
+          · 文字里能解析出 "x/y" 或 "剩余 x 次"，且 x <= 0；
+          · 配了 limit_max 时，读到 "x/y" 且 y <= limit_max 且 x <= 0。
+        读不到任何字 → 当作**没用完**（宁可多试一次，也别误判停掉）。
+        """
+        enter = self.p.get("enter") or {}
+        roi = enter.get("limit_roi")
+        if not roi:
+            return False
+        txt = self.read_limit_text()
+        if not txt:
+            return False
+        compact = "".join(ch for ch in txt if ch not in " \t\r\n")
+        keys = [str(k) for k in (enter.get("limit_keys") or []) if str(k)]
+        keys += list(self.LIMIT_ZERO_KEYS)
+        if any(k and k in compact for k in keys):
+            self.log(f"[次数] OCR：{compact[:60]} → 命中「次数用完」关键字")
+            return True
+        # 解析 "1/3"、"1／3"、"剩余 0 次" 这种
+        import re as _re
+        norm = (compact.replace("／", "/").replace("|", "/")
+                .replace("l", "/").replace("I", "/"))
+        m = _re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", norm)
+        if m:
+            left = int(m.group(1))
+            if left <= 0:
+                self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次，用完了")
+                return True
+            self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left}/{m.group(2)} 次")
+            return False
+        m2 = _re.search(r"剩余\D{0,4}(\d{1,3})", norm)
+        if m2:
+            left = int(m2.group(1))
+            if left <= 0:
+                self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次，用完了")
+                return True
+            self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次")
+            return False
+        self.log(f"[次数] OCR：{compact[:60]}（没认出次数，按“还有次数”处理）")
+        return False
+
     def enter_dungeon(self) -> bool:
         """① 点副本入口 → 立刻盯弹窗（出现就点）→ 进度条 ≥90% 才算进本。
 
@@ -2900,6 +2983,14 @@ class DungeonRunner:
         attempts = max(1, int(enter.get("retry", 3) or 1))
         spec = self.enter_dialog_spec() or {}
         poll = max(0.2, float((self.p.get("detect") or {}).get("poll", 0.4)))
+
+        # 先看副本次数用完没有：用完就不进本了，交给上层转跨图
+        if self.limit_reached():
+            self.limit_reached_flag = True
+            self._fail_reason = "副本次数已用完"
+            self.log("⚠ 副本挑战次数已用完 → 本轮不再进本"
+                     "（会自动去「跨图打BOSS」）")
+            return False
 
         if not enter.get("dungeon_pt"):
             self.log("没有标定「副本入口」，跳过进本这一步")
@@ -4273,6 +4364,7 @@ class DungeonRunner:
         self._round_no += 1
         self._fail_reason = ""
         self._boss_dead_confirmed = False
+        self.limit_reached_flag = False
         self._new_trace()
         self.log("=== 开始一轮 ===")
         self.log("[环境] " + self.env_banner())
@@ -4379,6 +4471,7 @@ class DungeonRunner:
                         self.trace.metric(分批名额=True, 说明=why)
                     except Exception:
                         pass
+                self._waiting_at_farm = False
                 return True
             self.log(f"[分批] {why} → 先在打怪点后台挂机，"
                      f"{poll:.0f}s 后再试（疲劳到了也先不打）")
@@ -4387,13 +4480,23 @@ class DungeonRunner:
                     self.trace.metric(分批等待=True, 说明=why)
                 except Exception:
                     pass
+            # 没名额：先走回「打怪点」，在那儿后台挂机等（不然会停在副本入口）
             farm = self._farm()
             point = farm.get("farm_pt")
-            if point:
-                # 没名额就回打怪点原地挂机（不移动、不进本）
+            if point and not getattr(self, "_waiting_at_farm", False):
+                travel = float(farm.get("travel_wait", 30.0) or 30.0)
+                self.log(f"[分批] 名额满 → 先走回打怪点挂机"
+                         f"（等寻路最多 {min(travel, poll * 2):.0f}s）")
+                if self._goto(point, min(travel, max(10.0, poll * 2.0)),
+                              "打怪点(等名额)"):
+                    self._waiting_at_farm = True
+                    self.gap("到打怪点后缓冲")
+                else:
+                    self.log("[分批] 走回打怪点失败 → 就地后台挂机等")
+            if point and getattr(self, "_waiting_at_farm", False):
                 self.combat(poll, desc="等名额·打怪点挂机", action=None)
             else:
-                # 没标打怪点：就在原地后台挂机等
+                # 没标打怪点 / 走不过去：就地后台挂机等（至少别停下不动）
                 self.combat(poll, desc="等名额·原地挂机", action=None)
         return False
 
@@ -4412,7 +4515,7 @@ class DungeonRunner:
         """
         # 分批：先拿名额，拿不到就在打怪点后台挂机等（不进本）
         if not self.wait_boss_slot():
-            return self._failed("等分批名额时被停止")
+            return self._failed("等分批名额时被停止", retryable=True)
         self._boss_slot_held = True
         try:
             return self._boss_round_inner(seconds)
@@ -4443,7 +4546,7 @@ class DungeonRunner:
                 elif self.nav_macro().get("fallback", False):
                     self.log("引路宏没识别到 BOSS 身形 → 回退到地图点位")
                     if not self.enter_dungeon():
-                        return self._failed("进副本失败")
+                        return self._failed("进副本失败", retryable=True)
                     if not self.run_loops():
                         return self._failed("BOSS 点打怪失败")
                 else:
@@ -4466,7 +4569,7 @@ class DungeonRunner:
             if st_in is not None:
                 (st_in.ok() if ok_in else st_in.fail("进本失败", 结果="没进本"))
             if not ok_in:
-                return self._failed("进副本失败")
+                return self._failed("进副本失败", retryable=True)
             if not self.run_loops():
                 return self._failed("BOSS 点打怪失败")
         self.loot_before_exit()
@@ -4489,8 +4592,10 @@ class DungeonRunner:
                 return self._failed("放入仓库失败")
         return True
 
-    def _failed(self, reason: str) -> bool:
+    def _failed(self, reason: str, retryable: bool = False) -> bool:
         self._fail_reason = str(reason)
+        if retryable:
+            self._fail_retryable = True
         self.log(f"本轮失败：{reason}")
         try:
             self.game.snapshot(f"fail_{reason}")
@@ -4573,24 +4678,38 @@ class DungeonRunner:
         retry = self.p.get("retry") or {}
         total = int(rounds if rounds is not None else retry.get("rounds", 0))
         gap = float(retry.get("gap", 8.0))
-        max_fail = max(1, int(retry.get("max_fail", 3)))
+        # 连续失败上限默认 8（以前 3，进本偶发失败会直接把程序停掉）
+        max_fail = max(1, int(retry.get("max_fail", 8) or 8))
         done = 0
         self.log(f"开始循环：轮数={total or '无限'} 间隔={gap:.0f}s")
         while not self._stopping():
             if total and done >= total:
                 break
+            self._fail_retryable = False
             ok = self.run_round(seconds)
             done += 1
+            if self.limit_reached_flag:
+                # 副本次数用完了：直接结束本页循环，交给 UI 转跨图
+                self.log("副本次数已用完 → 结束副本流程（准备转跨图打BOSS）")
+                break
             if ok:
                 self.stats["ok"] += 1
                 self.stats["failed_streak"] = 0
                 self.log(f"第 {done} 轮完成 ✓")
             else:
                 self.stats["fail"] += 1
-                self.stats["failed_streak"] += 1
-                if self.stats["failed_streak"] >= max_fail:
-                    self.log("连续失败，已停止")
-                    break
+                if self._fail_retryable:
+                    # 可重试的失败（进本超时/进度条没到/等名额被停止）：
+                    # 不清零也不累加，下一轮重新寻路就好，不要因此停掉程序
+                    self.log(f"这一轮失败可重试（{self._fail_reason or '偶发'}）"
+                             f"→ 不算进“连续失败”（当前 {self.stats['failed_streak']}"
+                             f"/{max_fail}）")
+                else:
+                    self.stats["failed_streak"] += 1
+                    if self.stats["failed_streak"] >= max_fail:
+                        self.log(f"连续失败 {self.stats['failed_streak']} 次"
+                                 f"（上限 {max_fail}），已停止")
+                        break
             if total and done >= total:
                 break
             if self._sleep_with_stop(gap):

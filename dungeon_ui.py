@@ -190,6 +190,8 @@ def pick_region(parent, hwnd: int, profile: dict, where: str,
         profile.setdefault("farm", {})["arrived"] = {
             "roi": roi_norm, "grid": 12, "sig": sig, "sim": 0.90,
         }
+    elif where == "enter.limit":
+        profile.setdefault("enter", {})["limit_roi"] = roi_norm
     elif where == "mount.text":
         profile.setdefault("mount", {})["text_roi"] = roi_norm
     elif where in ("mount.dialog", "mount.state"):
@@ -357,6 +359,8 @@ class MapCanvas(QWidget):
 class DungeonThread(QThread):
     line = Signal(str)
     finished_ok = Signal(int, int)
+    # 副本次数用完 → (slot 由外层补, hwnd)
+    limit_reached = Signal(int, int)
 
     def __init__(self, hwnd: int, profile: dict, rounds: Optional[int],
                  dry: bool = False, prefix: str = "", parent=None,
@@ -391,6 +395,8 @@ class DungeonThread(QThread):
                 return
             runner.run(self.rounds)
             self.finished_ok.emit(runner.stats["ok"], runner.stats["fail"])
+            if getattr(runner, "limit_reached_flag", False):
+                self.limit_reached.emit(int(self.hwnd), 1)
         except Exception as exc:  # pragma: no cover
             self.line.emit(f"[错误] {type(exc).__name__}: {exc}")
             self.finished_ok.emit(0, 0)
@@ -668,6 +674,16 @@ class DungeonTab(QWidget):
                     row0 + 5, 0)
         g.addWidget(self.lbl_loaded, row0 + 5, 1)
         g.addWidget(btn_loaded, row0 + 5, 2)
+
+        btn_limit = QPushButton("框选")
+        btn_limit.setFixedWidth(72)
+        btn_limit.clicked.connect(lambda: self._pick_extra_roi("enter.limit"))
+        self.lbl_limit = QLabel("未设置（不框就不检测次数）")
+        self.lbl_limit.setObjectName("muted")
+        g.addWidget(QLabel("① 副本次数区域（OCR 读剩余次数；用完自动转跨图）"),
+                    row0 + 4, 0)
+        g.addWidget(self.lbl_limit, row0 + 4, 1)
+        g.addWidget(btn_limit, row0 + 4, 2)
 
         btn_bossflag = QPushButton("框选")
         btn_bossflag.setFixedWidth(72)
@@ -1601,6 +1617,15 @@ class DungeonTab(QWidget):
                 else:
                     label.setText("未设置（可选）")
                     label.setStyleSheet("color: #444444;")
+            # 副本次数区域（可选，不框就不检测）
+            _limit_roi = enter.get("limit_roi")
+            if _limit_roi:
+                self.lbl_limit.setText("已设置 ✓（用完会自动转跨图）")
+                self.lbl_limit.setStyleSheet(
+                    "color: #15803d; font-weight: 600;")
+            else:
+                self.lbl_limit.setText("未设置（不框就不检测次数）")
+                self.lbl_limit.setStyleSheet("color: #444444;")
             hp_roi = farm.get("hp_roi")
             if hp_roi:
                 self.lbl_hp.setText("已设置 ✓")
@@ -1894,6 +1919,11 @@ class DungeonTab(QWidget):
             "enter.progress": ("加载进度条区域",
                                "进本时那条读条：框住整条进度条（左边起点到右边终点），"
                                "程序会连拍多帧量填充比例，≥90% 才算加载完"),
+            "enter.limit": ("副本次数区域",
+                            "框住游戏里显示「剩余次数 / 挑战次数」的那一小块"
+                            + chr(10) +
+                            "程序进本前会 OCR 这块：读到 0 次 / 已达上限 → "
+                            "本轮不再进本，并自动切到「跨图打BOSS」继续打。"),
             "farm.boss_present": ("BOSS 身形",
                                   "框住 BOSS 本体（身上的特征，不要框会动的特效）；"
                                   "跑到 BOSS 点后相似度够高才开始打，不够就重新寻路。"
@@ -2088,6 +2118,9 @@ class DungeonTab(QWidget):
         thread.finished_ok.connect(
             lambda ok, fail, s=slot: self._slot_done(s, ok, fail)
         )
+        thread.limit_reached.connect(
+            lambda hwnd, _x=1, s=slot: self._on_limit_reached(s, int(hwnd))
+        )
         thread.finished.connect(lambda s=slot: self._slot_finished(s))
         self.threads[slot] = thread
         self.multi_buttons[slot].setText("停止")
@@ -2189,6 +2222,35 @@ class DungeonTab(QWidget):
         thread.stop()
         self._log("已请求停止（最多 1 秒内生效）…")
         self.lbl_state.setText("正在停止…")
+
+    def _on_limit_reached(self, slot: int, hwnd: int) -> None:
+        """副本次数用完 → 自动去「跨图打BOSS」打。"""
+        self._log(f"⚠ 窗口{slot + 1} 副本次数已用完 → 自动切换到「跨图打BOSS」")
+        host = self.host
+        cross = getattr(host, "cross_tab", None)
+        if cross is None:
+            self._log("「跨图打BOSS」页没加载（可能是精简版）→ 需要手动切过去")
+            return
+        try:
+            tabs = getattr(host, "tabs", None)
+            if tabs is not None:
+                tabs.setCurrentWidget(cross)
+        except Exception:
+            pass
+        starter = getattr(cross, "start_for_hwnd", None)
+        if not callable(starter):
+            self._log("「跨图打BOSS」页不支持按窗口启动 → 请手动在那页点开始")
+            return
+        try:
+            ok = starter(int(hwnd))
+        except Exception as exc:
+            self._log(f"自动启动跨图失败：{type(exc).__name__}: {exc}")
+            return
+        if ok:
+            self._log(f"已经在「跨图打BOSS」页用窗口 0x{int(hwnd):X} 开始跑了")
+        else:
+            self._log(f"「跨图打BOSS」页没能启动（窗口 0x{int(hwnd):X}）→ "
+                      "请检查那页的多开行有没有选这个窗口")
 
     def _slot_done(self, slot: int, ok: int, fail: int) -> None:
         self._log(f"窗口{slot + 1} 结束：成功 {ok} 轮 / 失败 {fail} 轮")
