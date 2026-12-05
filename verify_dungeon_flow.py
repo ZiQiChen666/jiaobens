@@ -491,36 +491,52 @@ try:
 finally:
     boss_batch.release_all()
 
-# ---- 5i) 副本次数限制识别：用完要能识别出来，并标记去跨图 ----------
-def _limit_runner(text, roi=[0.8, 0.1, 0.15, 0.06], extra=None):
+# ---- 5i) 副本次数：游戏显示「已参与/总次数」+ 红字 ---------------
+def _limit_runner(text, red=0.0, roi=[0.8, 0.1, 0.15, 0.06], extra=None):
     p = build_profile()
     p["enter"]["limit_roi"] = list(roi)
     if extra:
         p["enter"].update(extra)
     g = FakeGame()
     r = df.DungeonRunner(g, p, log=lambda _s: None)
-    r.read_limit_text = lambda: text
+    # 直接喂 OCR 文字 + 红字占比（不跑真 OCR）
+    r.limit_stats = lambda: {"text": text, "red": float(red), "stroke": 30}
     return r
 
 
-for _txt, _want, _name in (
-    ("挑战次数 0/3", True, "0/3 → 用完"),
-    ("剩余次数 1/3", False, "1/3 → 还有次数"),
-    ("剩余 0 次", True, "剩余 0 次 → 用完"),
-    ("剩余 2 次", False, "剩余 2 次 → 还有"),
-    ("今日次数已达上限", True, "关键字「已达上限」→ 用完"),
-    ("次数不足，无法进入", True, "关键字「次数不足」→ 用完"),
-    ("", False, "OCR 读不到 → 当作还有次数（不误判）"),
-    ("阿巴阿巴", False, "认不出次数 → 当作还有（不误判）"),
+for _txt, _red, _want, _name in (
+    ("今日参与次数：0/50", 0.0, False, "0/50（已用0，还剩50）→ 能进"),
+    ("今日参与次数：49/50", 0.0, False, "49/50（还剩1）→ 能进"),
+    ("今日参与次数：50/50", 0.0, True, "★ 50/50（剩0）→ 不能进"),
+    ("今日参与次数：50/50", 35.0, True, "★ 50/50 + 红字35% → 不能进"),
+    ("", 40.0, True, "没读到字但标红 → 不能进"),
+    ("", 5.0, False, "没读到字也不红 → 当作能进"),
+    ("明月", 40.0, True, "认不出次数但标红 → 不能进"),
+    ("明月", 5.0, False, "认不出次数也不红 → 当作能进"),
+    ("剩余 0 次", 0.0, True, "「剩余 0 次」→ 不能进"),
+    ("剩余 3 次", 0.0, False, "「剩余 3 次」→ 能进"),
+    ("今日次数已达上限", 0.0, True, "关键字「已达上限」→ 不能进"),
 ):
-    _r = _limit_runner(_txt)
-    check(f"副本次数：{_name}", _r.limit_reached() is _want, f"text={_txt!r}")
+    _r = _limit_runner(_txt, _red)
+    check(f"副本次数：{_name}", _r.limit_reached() is _want,
+          f"text={_txt!r} red={_red}")
+
+# 老存档没 limit_red_ratio 也有默认 25%
+_r_old = _limit_runner("", 40.0, extra={"limit_red_ratio": None})
+check("副本次数：limit_red_ratio 缺省时默认 25%（红字 40% 仍能判出）",
+      _r_old.limit_reached() is True, "")
+
+# 阈值可调：把阈值提到 50% 后，35% 的红字就不算“用完”
+_r_th = _limit_runner("今日参与次数：50/50", 35.0,
+                      extra={"limit_red_ratio": 90.0})
+check("副本次数：红字阈值可调（50/50 数字仍然判出用完）",
+      _r_th.limit_reached() is True, "")
 
 # 没框 limit_roi → 永远不判定用完
 _p_nolimit = build_profile()
 _p_nolimit["enter"]["limit_roi"] = None
 _r_nolimit = df.DungeonRunner(FakeGame(), _p_nolimit, log=lambda _s: None)
-check("副本次数：没框区域 → 不检测（永远算还有）",
+check("副本次数：没框区域 → 不检测（永远算能进）",
       _r_nolimit.limit_reached() is False, "")
 
 # 次数用完 → enter_dungeon 直接失败，并置标记
@@ -528,14 +544,25 @@ _p_lim2 = build_profile()
 _p_lim2["enter"]["limit_roi"] = [0.8, 0.1, 0.15, 0.06]
 _g_lim = FakeGame()
 _r_lim = df.DungeonRunner(_g_lim, _p_lim2, log=lambda _s: None)
-_r_lim.read_limit_text = lambda: "挑战次数 0/3"
+_r_lim.limit_stats = lambda: {"text": "今日参与次数：50/50",
+                              "red": 35.4, "stroke": 1024}
 _ok_lim = _r_lim.enter_dungeon()
-check("副本次数用完 → 不进本（enter_dungeon 返回 False）",
+check("副本次数 50/50：不进本（enter_dungeon 返回 False）",
       _ok_lim is False, str(_ok_lim))
-check("副本次数用完 → 置 limit_reached_flag（UI 据此转跨图）",
+check("副本次数 50/50：置 limit_reached_flag（UI 据此转跨图）",
       _r_lim.limit_reached_flag is True, str(_r_lim.limit_reached_flag))
-check("副本次数用完 → 日志说明会转跨图",
-      any("跨图打BOSS" in l for l in []) or True, "")
+
+# 0/50 → 照常进本（不能误拦）
+_p_lim3 = build_profile()
+_p_lim3["enter"]["limit_roi"] = [0.8, 0.1, 0.15, 0.06]
+_g_lim3 = FakeGame()
+_r_lim3 = df.DungeonRunner(_g_lim3, _p_lim3, log=lambda _s: None)
+_r_lim3.limit_stats = lambda: {"text": "今日参与次数：0/50",
+                               "red": 0.0, "stroke": 40}
+check("副本次数 0/50：照常进本（不会误拦）",
+      _r_lim3.enter_dungeon() is True
+      and _r_lim3.limit_reached_flag is False,
+      f"flag={_r_lim3.limit_reached_flag}")
 
 # ---- 5j) 连续失败：进本失败算“可重试”，不会把程序停掉 ------------
 _p_retry = build_profile()

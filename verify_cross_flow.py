@@ -756,6 +756,34 @@ finally:
     boss_batch.release_all()
     df.load_profile = _orig_load
 
+# ---- 「副本次数用完」自动转跨图：start_for_hwnd 能找到/补位并启动 ----
+try:
+    from PySide6.QtWidgets import QApplication as _QA
+    import dungeon_cross_ui as _dcu
+    _qapp = _QA.instance() or _QA([])
+
+    class _Host:
+        _name_roi_norm = None
+        def register_tab_hotkeys(self, *a):
+            return True
+        def log(self, *a):
+            pass
+
+    _cross = _dcu.CrossTab(_Host())
+    _cross._refresh_multi_windows = lambda: None
+    _crossed = []
+    _cross._toggle_slot = lambda slot: _crossed.append(slot)
+    _ok_start = _cross.start_for_hwnd(0xDEAD)
+    check("副本次数用完转跨图：能按窗口自动找行/补位并启动",
+          _ok_start is True and len(_crossed) == 1, f"ok={_ok_start} slots={_crossed}")
+    check("副本次数用完转跨图：那一行的窗口被设成传入的 hwnd",
+          bool(_crossed)
+          and int(_cross.multi_combos[_crossed[0]].currentData() or 0) == 0xDEAD,
+          str(_cross.multi_combos[_crossed[0]].currentData()
+              if _crossed else None))
+except Exception as _exc:  # Qt 起不来就跳过（不影响纯逻辑自检）
+    print(f"SKIP 转跨图 UI 用例：{type(_exc).__name__}: {_exc}")
+
 print()
 if fails:
     print("FAIL:", fails)

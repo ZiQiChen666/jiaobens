@@ -32,6 +32,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -2895,75 +2896,120 @@ class DungeonRunner:
     LIMIT_ZERO_KEYS = ("已达上限", "次数不足", "次数用完", "今日已用完",
                        "次数已满", "无法进入")
 
-    def read_limit_text(self) -> str:
-        """OCR「副本限制次数」那块小区域；没框/失败返回 ""。"""
+    def limit_stats(self) -> dict:
+        """量一次「副本次数」区域：OCR 文字 + 红字占比。
+
+        游戏显示的是 **「已参与/总次数」**：
+          · `0/50`  = 已用 0 次，还剩 50 次 → 还能进
+          · `50/50` = 已用 50 次，剩 0 次  → 进不去
+        文字变红也表示「进不去」。
+        """
         enter = self.p.get("enter") or {}
         roi = enter.get("limit_roi")
+        out = {"text": "", "red": 0.0, "stroke": 0}
         if not roi:
-            return ""
+            return out
         fr = self.grab()
         if fr is None:
-            return ""
+            return out
         w, h, data = fr
         try:
             rect = app.roi_from_norm(tuple(float(v) for v in roi), w, h)
         except Exception:
-            return ""
-        if rect[2] < 6 or rect[3] < 6:
-            return ""
+            return out
+        x, y, rw, rh = rect
+        if rw < 6 or rh < 6:
+            return out
+        # 1) 红字占比（不用 OCR，很快）
         try:
-            if not _OCR_LOCK.acquire(timeout=2.0):
-                return ""
-            try:
-                return (app.ocr_text_from_bgra(data, w, h, rect) or "").strip()
-            finally:
-                _OCR_LOCK.release()
+            arr = np.frombuffer(data, dtype=np.uint8).reshape((h, w, 4))
+            crop = arr[y:y + rh, x:x + rw, :3].astype(np.int16)   # BGRA
+            b, g, r = crop[..., 0], crop[..., 1], crop[..., 2]
+            med = np.median(crop.reshape(-1, 3), axis=0)
+            stroke = np.abs(crop - med).sum(axis=2) > 90
+            out["stroke"] = int(stroke.sum())
+            if out["stroke"] >= 10:
+                sr, sg, sb = r[stroke], g[stroke], b[stroke]
+                red = (sr - sg > 60) & (sr - sb > 60) & (sg < 140)
+                out["red"] = float(red.mean() * 100.0)
         except Exception:
-            return ""
+            pass
+        # 2) OCR 文字
+        try:
+            if _OCR_LOCK.acquire(timeout=2.0):
+                try:
+                    out["text"] = (app.ocr_text_from_bgra(data, w, h, rect)
+                                   or "").strip()
+                finally:
+                    _OCR_LOCK.release()
+        except Exception:
+            pass
+        return out
+
+    def read_limit_text(self) -> str:
+        """OCR「副本限制次数」那块小区域；没框/失败返回 ""。"""
+        return self.limit_stats().get("text") or ""
 
     def limit_reached(self) -> bool:
-        """副本次数是不是用完了（只在框了 limit_roi 时才判断）。
+        """副本次数是不是进不去了（只在框了 limit_roi 时才判断）。
 
-        判定（任一成立即算用完）：
-          · OCR 文字里有「已达上限 / 次数不足 / 次数用完 …」这类关键字；
-          · 文字里能解析出 "x/y" 或 "剩余 x 次"，且 x <= 0；
-          · 配了 limit_max 时，读到 "x/y" 且 y <= limit_max 且 x <= 0。
-        读不到任何字 → 当作**没用完**（宁可多试一次，也别误判停掉）。
+        游戏显示 **「已参与/总次数」**：
+          · `0/50`  → 还剩 50 次 → 还能进
+          · `50/50` → 还剩 0 次  → 进不去
+        文字标红也表示进不去（OCR 认不出时靠它兜底）。
+
+        读不到字、也不红 → 当作**还能进**（宁可多试一次，别误判停掉）。
         """
         enter = self.p.get("enter") or {}
-        roi = enter.get("limit_roi")
-        if not roi:
+        if not enter.get("limit_roi"):
             return False
-        txt = self.read_limit_text()
-        if not txt:
+        st = self.limit_stats()
+        txt = str(st.get("text") or "")
+        red = float(st.get("red") or 0.0)
+        compact = "".join(ch for ch in txt if not ch.isspace())
+        red_th = float(enter.get("limit_red_ratio", 25.0) or 25.0)
+        red_txt = f"（红字 {red:.0f}%）"
+
+        if not compact:
+            if red >= red_th:
+                self.log(f"[次数] 没读到字，但红字 {red:.0f}% ≥ "
+                         f"{red_th:.0f}% → 判定次数已用完")
+                return True
+            self.log(f"[次数] 没读到字、也不红（红字 {red:.0f}%）→ 当作还有次数")
             return False
-        compact = "".join(ch for ch in txt if ch not in " \t\r\n")
+
         keys = [str(k) for k in (enter.get("limit_keys") or []) if str(k)]
         keys += list(self.LIMIT_ZERO_KEYS)
         if any(k and k in compact for k in keys):
-            self.log(f"[次数] OCR：{compact[:60]} → 命中「次数用完」关键字")
+            self.log(f"[次数] OCR：{compact[:60]} → 命中「没法进」关键字")
             return True
-        # 解析 "1/3"、"1／3"、"剩余 0 次" 这种
-        import re as _re
-        norm = (compact.replace("／", "/").replace("|", "/")
-                .replace("l", "/").replace("I", "/"))
-        m = _re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", norm)
-        if m:
-            left = int(m.group(1))
-            if left <= 0:
-                self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次，用完了")
+
+        _m = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})",
+                       compact.replace("／", "/").replace("|", "/"))
+        if _m:
+            used, total = int(_m.group(1)), int(_m.group(2))
+            left = total - used
+            if total > 0 and left <= 0:
+                self.log(f"[次数] OCR：{compact[:60]} → 已用 {used}/{total}，"
+                         f"剩余 0 次 → 用完了{red_txt}")
                 return True
-            self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left}/{m.group(2)} 次")
+            self.log(f"[次数] OCR：{compact[:60]} → 已用 {used}/{total}，"
+                     f"还剩 {left} 次 → 继续打{red_txt}")
             return False
-        m2 = _re.search(r"剩余\D{0,4}(\d{1,3})", norm)
-        if m2:
-            left = int(m2.group(1))
+        _m2 = re.search(r"剩余\D{0,4}(\d{1,3})", compact)
+        if _m2:
+            left = int(_m2.group(1))
             if left <= 0:
-                self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次，用完了")
+                self.log(f"[次数] OCR：{compact[:60]} → 剩余 0 次，用完了")
                 return True
             self.log(f"[次数] OCR：{compact[:60]} → 剩余 {left} 次")
             return False
-        self.log(f"[次数] OCR：{compact[:60]}（没认出次数，按“还有次数”处理）")
+        if red >= red_th:
+            self.log(f"[次数] OCR：{compact[:40]}（认不出次数），但红字 "
+                     f"{red:.0f}% ≥ {red_th:.0f}% → 判定次数已用完")
+            return True
+        self.log(f"[次数] OCR：{compact[:40]}（认不出次数、也不红 "
+                 f"{red:.0f}%）→ 当作还有次数")
         return False
 
     def enter_dungeon(self) -> bool:

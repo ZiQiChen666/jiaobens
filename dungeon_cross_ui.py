@@ -997,16 +997,17 @@ class CrossTab(QWidget):
         if not hwnd:
             return False
         self._refresh_multi_windows()
+        combos = getattr(self, "multi_combos", []) or []
         slot = -1
-        for i, combo in enumerate(getattr(self, "multi_combos", []) or []):
+        # ① 已经有一行选着这个窗口
+        for i, combo in enumerate(combos):
             if int(combo.currentData() or 0) == hwnd:
                 slot = i
                 break
+        # ② 否则找个「开始」状态的行，把下拉切到它
         if slot < 0:
-            # 找一个没在跑、且下拉里有这个窗口的行
-            for i, combo in enumerate(self.multi_combos):
-                btn = self.multi_buttons[i]
-                if btn.text() != "开始":
+            for i, combo in enumerate(combos):
+                if self.multi_buttons[i].text() != "开始":
                     continue
                 idx = combo.findData(hwnd)
                 if idx >= 0:
@@ -1015,10 +1016,48 @@ class CrossTab(QWidget):
                     combo.blockSignals(False)
                     slot = i
                     break
+        # ③ 列表里没有这个窗口（刚开/标题变了/窗口刚换）：
+        #    优先用空行；没有空行就**复用一个没在运行的行**（把窗口换过去）
         if slot < 0:
+            try:
+                import win32gui as _wg
+                title = _wg.GetWindowText(hwnd) or f"0x{hwnd:X}"
+            except Exception:
+                title = f"0x{hwnd:X}"
+            label = f"{title} [0x{hwnd:X}]"
+            target = -1
+            # 先找空行
+            for i, combo in enumerate(combos):
+                if combo.currentData() is not None:
+                    continue
+                if self.multi_buttons[i].text() != "开始":
+                    continue
+                target = i
+                break
+            # 没有空行 → 找一个「开始」状态（没在跑）的行复用
+            if target < 0:
+                for i in range(len(combos)):
+                    if self.multi_buttons[i].text() == "开始":
+                        target = i
+                        break
+            if target >= 0:
+                combo = combos[target]
+                combo.blockSignals(True)
+                idx = combo.findData(hwnd)
+                if idx < 0:
+                    combo.addItem(label, hwnd)
+                    idx = combo.count() - 1
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+                slot = target
+        if slot < 0:
+            self._log(f"「跨图打BOSS」页没有空行可用（窗口 0x{hwnd:X}）"
+                      "→ 请在那页手动选窗口后再点开始")
             return False
         if self.multi_buttons[slot].text() != "开始":
             return False
+        if not self.multi_map_combos[slot].currentText():
+            pass
         self._toggle_slot(slot)
         return True
 
